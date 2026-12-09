@@ -16,8 +16,7 @@ from httpx import AsyncClient, Response
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from spirrow_conclair.api import messages as messages_mod
-from spirrow_conclair.api import threads as threads_mod
+from spirrow_conclair.services import idempotency as idempotency_svc
 
 P = "p"
 OWNER = "alice"
@@ -549,32 +548,98 @@ async def test_non_close_post_reads_back_nulls(client: AsyncClient) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Same key sent concurrently (15). Same barrier shape as
-# test_api_double_close_race.py: the pause sits in front of the row lock.
+# Same key sent concurrently (15).
+#
+# The two requests must overlap between the key lookup and the commit: the
+# first holds the thread row lock with no key row committed yet while the
+# second is already asking for that lock. So the pause sits *behind* the lock,
+# at the key lookup (`idempotency_svc.find_key`, first call only), and the
+# first request is released only once Postgres reports the second as blocked
+# by the first's backend on a `FOR UPDATE` row-lock wait. The oracle is
+# Postgres's own answer (`pg_blocking_pids`), not elapsed time; the sleep in
+# the probe loop only yields the event loop. This is the same probe as
+# `test_settled_disposition_cas_race.py::_wait_until_blocked_by`. The test
+# itself is the third party that releases the holder, so there is no circular
+# wait (the reason `test_api_double_close_race.py` keeps its seam in front of
+# the lock does not apply here).
 # ---------------------------------------------------------------------------
+
+_PROBE_DEADLINE_SEC = 15.0
+_ROW_LOCK_WAIT_EVENTS = frozenset({"transactionid", "tuple"})
 
 
 @dataclass
-class _Barrier:
-    first_entered: asyncio.Event
+class _LockedPause:
+    first_locked: asyncio.Event
     release_first: asyncio.Event
-    entry_count: int = 0
+    holder_pid: int | None = None
+    calls: int = 0
 
 
-def _install_barrier(monkeypatch: pytest.MonkeyPatch) -> _Barrier:
-    real = messages_mod.post_message_in_session
-    barrier = _Barrier(first_entered=asyncio.Event(), release_first=asyncio.Event())
+def _pause_first_key_lookup(monkeypatch: pytest.MonkeyPatch) -> _LockedPause:
+    real = idempotency_svc.find_key
+    pause = _LockedPause(first_locked=asyncio.Event(), release_first=asyncio.Event())
 
-    async def wrapped(*args, **kwargs):  # type: ignore[no-untyped-def]
-        barrier.entry_count += 1
-        if barrier.entry_count == 1:
-            barrier.first_entered.set()
-            await barrier.release_first.wait()
-        return await real(*args, **kwargs)
+    async def wrapped(session: AsyncSession, **kwargs: Any) -> Any:
+        pause.calls += 1
+        if pause.calls == 1:
+            # Called right after `refresh(thread, with_for_update=True)`, so
+            # this backend holds the thread row lock while it waits here.
+            pause.holder_pid = (
+                await session.execute(text("SELECT pg_backend_pid()"))
+            ).scalar_one()
+            pause.first_locked.set()
+            await pause.release_first.wait()
+        return await real(session, **kwargs)
 
-    monkeypatch.setattr(messages_mod, "post_message_in_session", wrapped)
-    monkeypatch.setattr(threads_mod, "post_message_in_session", wrapped)
-    return barrier
+    monkeypatch.setattr(idempotency_svc, "find_key", wrapped)
+    return pause
+
+
+async def _wait_until_blocked_by(
+    session_factory: async_sessionmaker[AsyncSession],
+    holder_pid: int,
+    waiter: asyncio.Task[Response],
+) -> dict[str, Any]:
+    """The backend Postgres reports as blocked by ``holder_pid``.
+
+    Fails if the waiter finishes without ever blocking, or if Postgres reports
+    nothing within the deadline.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _PROBE_DEADLINE_SEC
+    async with session_factory() as probe:
+        while True:
+            if waiter.done():
+                resp = waiter.result()
+                pytest.fail(
+                    "the second request finished without waiting on the first "
+                    f"request's row lock: {resp.status_code} {resp.text}"
+                )
+            rows = (
+                (
+                    await probe.execute(
+                        text(
+                            "SELECT pid, wait_event_type, wait_event, query "
+                            "FROM pg_stat_activity "
+                            "WHERE :holder = ANY(pg_blocking_pids(pid))"
+                        ),
+                        {"holder": holder_pid},
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            await probe.rollback()  # each poll is its own snapshot
+            if rows:
+                (row,) = rows
+                return dict(row)
+            if loop.time() > deadline:
+                pytest.fail(
+                    f"no backend reported as blocked by pid {holder_pid} within "
+                    f"{_PROBE_DEADLINE_SEC}s"
+                )
+            await asyncio.sleep(0.01)
 
 
 async def test_concurrent_same_key_one_writes_one_replays(
@@ -583,7 +648,7 @@ async def test_concurrent_same_key_one_writes_one_replays(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     await _open(client)
-    barrier = _install_barrier(monkeypatch)
+    pause = _pause_first_key_lookup(monkeypatch)
     body = {
         "type": "decide",
         "author": OWNER,
@@ -593,16 +658,32 @@ async def test_concurrent_same_key_one_writes_one_replays(
     }
 
     task_first = asyncio.create_task(_post(client, body))
-    await barrier.first_entered.wait()
-    second = await _post(client, body)
-    barrier.release_first.set()
-    first = await task_first
+    task_second: asyncio.Task[Response] | None = None
+    try:
+        await asyncio.wait_for(pause.first_locked.wait(), _PROBE_DEADLINE_SEC)
+        assert pause.holder_pid is not None
+        # The first request holds the thread row lock and has looked up
+        # nothing yet; no key row is committed.
+        assert (await _counts(session_factory))["message_idempotency_keys"] == 0
 
-    assert second.status_code == 201, second.text
-    assert second.json()["replayed"] is False
+        task_second = asyncio.create_task(_post(client, body))
+        blocked = await _wait_until_blocked_by(session_factory, pause.holder_pid, task_second)
+        assert blocked["wait_event_type"] == "Lock", blocked
+        assert blocked["wait_event"] in _ROW_LOCK_WAIT_EVENTS, blocked
+        assert "FOR UPDATE" in blocked["query"].upper(), blocked
+    finally:
+        pause.release_first.set()
+
+    first = await task_first
+    assert task_second is not None
+    second = await task_second
+
     assert first.status_code == 201, first.text
-    assert first.json()["replayed"] is True
-    assert first.json()["msg"]["msg_id"] == second.json()["msg"]["msg_id"]
+    assert first.json()["replayed"] is False
+    assert second.status_code == 201, second.text
+    assert second.json()["replayed"] is True
+    assert second.json()["msg"]["msg_id"] == first.json()["msg"]["msg_id"]
+    assert pause.calls == 2  # the second request reached the lookup after the lock
     counts = await _counts(session_factory)
     assert counts["messages"] == 2  # propose + one close
     assert counts["message_idempotency_keys"] == 1
