@@ -13,6 +13,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Path, Query, status
 from sqlalchemy import ColumnElement, Select, func, nulls_last, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from spirrow_conclair.api.messages import post_message_in_session
 from spirrow_conclair.db import SessionDep
@@ -86,6 +87,21 @@ async def open_thread(
     body: OpenThreadRequest,
     session: SessionDep,
 ) -> OpenThreadResponse:
+    return await open_thread_impl(project, body, session)
+
+
+async def open_thread_impl(
+    project: str,
+    body: OpenThreadRequest,
+    session: AsyncSession,
+    *,
+    authenticated_principal: str | None = None,
+) -> OpenThreadResponse:
+    """``open_thread`` with the principal the UDS app authenticated.
+
+    The TCP route passes no principal, so its propose msg stores NULL; only
+    ``principal_app`` passes one.
+    """
     timestamp = body.timestamp or datetime.now(UTC)
 
     async with session.begin():
@@ -141,6 +157,7 @@ async def open_thread(
             embodiment=body.embodiment,
             role=body.role,
             next_participant=body.next_participant,
+            authenticated_principal=authenticated_principal,
         )
         event_orm = ChatroomEvent(
             project=project,
@@ -406,6 +423,18 @@ async def close_thread(
     body: CloseThreadRequest,
     session: SessionDep,
 ) -> CloseThreadResponse:
+    return await close_thread_impl(project, thread_id, body, session)
+
+
+async def close_thread_impl(
+    project: str,
+    thread_id: str,
+    body: CloseThreadRequest,
+    session: AsyncSession,
+    *,
+    authenticated_principal: str | None = None,
+) -> CloseThreadResponse:
+    """``close_thread`` with the principal the UDS app authenticated."""
     async with session.begin():
         thread = await integrity_svc.fetch_thread_or_raise(
             session, project=project, thread_id=thread_id
@@ -458,6 +487,7 @@ async def close_thread(
             owner_override=body.owner_override,
             owner_override_reason=body.owner_override_reason,
             close_sanction=body.close_sanction,
+            authenticated_principal=authenticated_principal,
         )
         # affects_threads is a thread-level field patched *after*
         # post_message_in_session, not before. The row-lock refresh inside

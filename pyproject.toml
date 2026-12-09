@@ -40,6 +40,7 @@ dev = [
 
 [project.scripts]
 spirrow-conclair = "spirrow_conclair.main:main"
+spirrow-conclair-principal = "spirrow_conclair.principal_app:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/spirrow_conclair"]

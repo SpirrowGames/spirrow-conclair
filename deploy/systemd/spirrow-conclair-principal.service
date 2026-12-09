@@ -1,0 +1,42 @@
+[Unit]
+Description=Spirrow Conclair - principal (UDS) write surface
+Documentation=https://github.com/SpirrowGames/spirrow-conclair
+# T-conclair-relay-principal-surface v1 §2 (msg-027). Separate process from
+# spirrow-conclair.service; that unit (and its migration) is unchanged and
+# runs first. Installing this unit, choosing the socket path and the group,
+# and deploying are done on Takahito's instruction (ADR-2026-10-22-24); the
+# owner / group / members of the runtime directory are checked before the
+# deploy, not by this file.
+After=spirrow-conclair.service
+Requires=infra-stack.service
+
+[Service]
+Type=simple
+User=sgadmin
+Group=sgadmin
+WorkingDirectory=/home/sgadmin/services/spirrow/spirrow-conclair
+EnvironmentFile=/home/sgadmin/services/spirrow/spirrow-conclair/.env
+
+# /run/spirrow-conclair-principal, mode 0750, emptied on stop. The app
+# refuses to start if this directory is other-writable or the socket path
+# already exists, binds under umask 0117 and chmods the socket to 0660.
+RuntimeDirectory=spirrow-conclair-principal
+RuntimeDirectoryMode=0750
+Environment=PRINCIPAL_SOCKET_PATH=/run/spirrow-conclair-principal/principal.sock
+
+ExecStart=/home/sgadmin/services/spirrow/spirrow-conclair/.venv/bin/spirrow-conclair-principal
+
+MemoryMax=1G
+Restart=on-failure
+RestartSec=5
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+# No network listener: the only endpoint is the socket above.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

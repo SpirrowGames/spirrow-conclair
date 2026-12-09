@@ -48,6 +48,20 @@ class Settings(BaseSettings):
     # A naive value is read as UTC.
     sanction_recording_since: datetime | None = None
 
+    # --- UDS principal app (T-conclair-relay-principal-surface v1 §2) ---
+    #
+    # The one principal allowed to call the relay route, compared by exact
+    # string equality. Empty (the default) refuses every relay with
+    # ``RelayPrincipalNotAllowed``: fail-closed until a deployment names it.
+    # The same principal is refused on the UDS open / post / close routes
+    # (``RelayPrincipalScope``), so the relay credential cannot write the
+    # references that M-3 d counts as permission.
+    relay_principal: str = ""
+    # Path of the UDS socket the principal app binds. Empty refuses to start.
+    # Meant to live in a systemd ``RuntimeDirectory`` (mode 0750); the
+    # directory's owner / group are checked at deploy time, not here.
+    principal_socket_path: str = ""
+
 
 def get_settings() -> Settings:
     return Settings()

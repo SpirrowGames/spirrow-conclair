@@ -326,6 +326,18 @@ async def post_message(
     body: PostMessageRequest,
     session: SessionDep,
 ) -> PostMessageResponse:
+    return await post_message_impl(project, thread_id, body, session)
+
+
+async def post_message_impl(
+    project: str,
+    thread_id: str,
+    body: PostMessageRequest,
+    session: AsyncSession,
+    *,
+    authenticated_principal: str | None = None,
+) -> PostMessageResponse:
+    """``post_message`` with the principal the UDS app authenticated."""
     async with session.begin():
         thread = await integrity_svc.fetch_thread_or_raise(
             session, project=project, thread_id=thread_id
@@ -358,6 +370,7 @@ async def post_message(
             owner_override=body.owner_override,
             owner_override_reason=body.owner_override_reason,
             close_sanction=body.close_sanction,
+            authenticated_principal=authenticated_principal,
         )
 
     return PostMessageResponse(
