@@ -24,6 +24,15 @@ from spirrow_conclair.exceptions import (
 )
 
 
+def _utf8_safe(text: str) -> str:
+    """``text``, with any unpaired surrogate written out as ``\\uXXXX`` text."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "backslashreplace").decode("utf-8")
+    return text
+
+
 def _jsonable(value: Any) -> Any:
     """Coerce one validation-error value into something JSON can hold.
 
@@ -39,11 +48,19 @@ def _jsonable(value: Any) -> Any:
     holds plain scalars. Coercing here rather than avoiding ``ValueError`` in
     the one schema fixes the class instead of the instance: the next
     validator someone writes does not have to rediscover this.
+
+    The same holds for a string with no UTF-8 form: JSON lets a body carry
+    an escaped unpaired surrogate (``"\\udfff"``), pydantic echoes it back as
+    ``input``, and ``JSONResponse`` fails to encode it. Such a string is
+    rendered with the surrogate as the literal text ``\\udfff``. Pinned by
+    ``tests/unit/test_error_handlers.py::test_unpaired_surrogate_input_still_renders_422``.
     """
-    if value is None or isinstance(value, (str, int, float, bool)):
+    if isinstance(value, str):
+        return _utf8_safe(value)
+    if value is None or isinstance(value, (int, float, bool)):
         return value
     if isinstance(value, dict):
-        return {str(key): _jsonable(item) for key, item in value.items()}
+        return {_utf8_safe(str(key)): _jsonable(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [_jsonable(item) for item in value]
     return str(value)

@@ -272,6 +272,7 @@ async def test_keyed_post_with_unpaired_surrogate_in_content_is_422(
     before = await _counts(session_factory)
     r = await _post_raw(client, json.dumps(_report("hi \udfff", idempotency_key="k1")), "")
     assert r.status_code == 422, r.text
+    assert r.json()["error_type"] == "ValidationError"
     assert await _counts(session_factory) == before
 
 
