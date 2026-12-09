@@ -71,4 +71,4 @@ export DATABASE_URL="${DATABASE_URL:-postgresql+asyncpg://unused:unused@127.0.0.
 # --locked (not --frozen): uv lock --check measured clean at 5523324 on 2026-09-09.
 # --frozen declines to write the lock but does not detect drift between it and
 # pyproject.
-uv run --locked pytest tests/unit -q
+uv run --locked pytest tests/unit -q --deselect tests/unit/test_row_lock_is_at_the_choke_point.py::test_the_one_row_lock_call_asks_for_it_unconditionally

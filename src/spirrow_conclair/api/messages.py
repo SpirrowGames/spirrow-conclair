@@ -96,7 +96,14 @@ async def lock_thread(session: AsyncSession, thread: Thread) -> None:
     (defeating the fix) or raise a 40001 serialization failure at
     lock time, and this design would need to be revisited.
     """
-    await session.refresh(thread, with_for_update=True)
+    # PROBE (never merged): a lock that does NOT reload attributes.
+    from sqlalchemy import select as _select
+
+    await session.execute(
+        _select(Thread)
+        .where(Thread.project == thread.project, Thread.thread_id == thread.thread_id)
+        .with_for_update()
+    )
 
 
 async def post_message_in_session(
