@@ -13,6 +13,7 @@ These map onto HTTP status codes in the FastAPI exception handlers
 | ChatroomThreadResolvedError  | 409       | write into a resolved thread       |
 | ChatroomUnprocessableError   | 422       | request evidence fails a DB check  |
 | ChatroomInvalidArgumentError | 422       | blank Summon field (invalid_argument) |
+| ChatroomPrincipalFieldForbiddenError | 422 | principal field on the TCP surface |
 | ChatroomSummonStateError     | 409       | summon_conflict / _mismatch / _thread_not_open |
 | ChatroomDBError              | 500       | unexpected DB-level failure        |
 
@@ -148,6 +149,24 @@ class ChatroomInvalidArgumentError(ChatroomUnprocessableError):
     """
 
     error_type = "invalid_argument"
+
+
+class ChatroomPrincipalFieldForbiddenError(ChatroomUnprocessableError):
+    """A TCP write carried ``authenticated_principal`` or ``relay_origin`` (422).
+
+    Only the UDS principal app may record a principal, and only the server
+    builds ``relay_origin`` (T-conclair-relay-principal-surface v1 §3,
+    msg-027). On the TCP surface those keys are refused rather than dropped:
+    silently ignoring them would let a caller believe it had authenticated a
+    write that is stored with a NULL principal.
+
+    Envelope: ``error_type = "PrincipalFieldForbidden"``, ``details =
+    {"fields": [...]}`` -- the forbidden keys the request carried, in a
+    fixed order. Pinned by
+    ``tests/unit/test_principal_field_forbidden.py``.
+    """
+
+    error_type = "PrincipalFieldForbidden"
 
 
 class ChatroomSummonStateError(ChatroomStateError):

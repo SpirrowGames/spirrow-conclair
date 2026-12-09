@@ -35,6 +35,70 @@ ProjectPath = Annotated[str, Path(min_length=1, max_length=200)]
 ThreadIdPath = Annotated[str, Path(min_length=1, max_length=200)]
 
 
+async def lock_thread(session: AsyncSession, thread: Thread) -> None:
+    """Take ``thread``'s row lock and reload its attributes in the same read.
+
+    Contract (T-conclair-relay-principal-surface v2, msg-029 Obj-1-1):
+
+    - After this returns, every attribute of ``thread`` holds the value
+      committed at the moment the lock was granted -- the read that takes the
+      lock is the read that reloads them.
+    - A caller must not decide anything from an attribute it read *before*
+      calling this. Loading the row first (``fetch_thread_or_raise``) is for
+      existence only.
+
+    The two callers are ``post_message_in_session`` and the relay route
+    (``api.relay``). Both live behind this one function, so
+    ``with_for_update`` still has exactly one call site in the tree
+    (``tests/unit/test_row_lock_is_at_the_choke_point.py``).
+
+    Why a reload and not a second ``select``, and the lock order:
+
+    This is the reason the assert/transition block in
+    ``post_message_in_session`` can read `thread.status` and trust it.
+    ``SELECT ... FOR UPDATE`` on the thread row serialises every writer
+    against the same thread until this transaction commits: whichever
+    request wins the lock reads the newest committed state, does the
+    read-modify-write, and releases; the next request then sees the
+    committed result and is refused (or accepted) by the existing
+    ``compute_transition`` / ``assert_closes_thread_rule`` rules with
+    no new error type introduced.
+
+    ``session.refresh(..., with_for_update=True)``, not a bare
+    ``SELECT FOR UPDATE``, because the caller has already loaded this
+    ORM instance (``fetch_thread_or_raise``). A second ``select()``
+    would take the row lock but hand back the identity-map instance
+    with its stale attributes still in place -- ``populate_existing``
+    off, no attribute merge -- so the lock would be held while
+    ``thread.status`` remained the pre-race value the race exists to
+    invalidate. ``refresh`` reloads the attributes as part of the
+    locking read; that reload is what makes the lock load-bearing.
+
+    The single choke point matters. ``post_message_in_session`` is the
+    only path that writes a msg to an existing thread (open_thread
+    constructs a fresh row and has no competitor), so one line here
+    covers every write route; a per-caller ``FOR UPDATE`` on the outer
+    ``fetch_thread_or_raise`` would still be correct today but would
+    lose the guarantee the first time a new caller forgot to add it.
+    ``git grep with_for_update`` returning exactly one hit is how a
+    reviewer can see that guarantee has not drifted.
+
+    Lock order across the transaction is row(thread) -> advisory
+    (project) -- consistent for every writer (the allocator takes the
+    advisory lock; nothing takes them in the reverse order), so this
+    cannot deadlock. A caller that locks two threads (the relay route
+    locks origin and target) takes the two rows in ascending
+    ``thread_id`` order before any advisory lock, so two relays in
+    opposite directions also queue rather than deadlock.
+
+    READ COMMITTED is assumed; on REPEATABLE READ or SERIALIZABLE the
+    refresh would either read the same snapshot
+    (defeating the fix) or raise a 40001 serialization failure at
+    lock time, and this design would need to be revisited.
+    """
+    await session.refresh(thread, with_for_update=True)
+
+
 async def post_message_in_session(
     session: AsyncSession,
     *,
@@ -57,6 +121,8 @@ async def post_message_in_session(
     owner_override: bool = False,
     owner_override_reason: str | None = None,
     close_sanction: CloseSanction | None = None,
+    authenticated_principal: str | None = None,
+    relay_origin: dict[str, Any] | None = None,
 ) -> tuple[Message, str | None]:
     """Insert a single message + status-transition event (if any).
 
@@ -77,49 +143,22 @@ async def post_message_in_session(
     "no record" can mean "did not come through the write path". Putting the
     recorder in the callers instead would make one forgotten call site
     indistinguishable from a direct INSERT -- see ``services.close_sanction``.
+
+    ``authenticated_principal`` / ``relay_origin`` are keyword-only and
+    default to None. Only the UDS principal app (``principal_app``) passes a
+    non-None value; the TCP routes never do, and their request models refuse
+    both keys (``schemas.message.refuse_principal_fields``). Contract for a
+    future importer: it must write both as NULL and ship a test that checks
+    it. That is a rule stated here, not something this function enforces.
     """
     references_threads = list(references_threads or [])
     related_tasks = list(related_tasks or [])
     tags = list(tags or [])
     timestamp = timestamp or datetime.now(UTC)
 
-    # The one place a per-thread row lock is taken, and the reason the
-    # assert/transition block below can read `thread.status` and trust it.
-    # ``SELECT ... FOR UPDATE`` on the thread row serialises every writer
-    # against the same thread until this transaction commits: whichever
-    # request wins the lock reads the newest committed state, does the
-    # read-modify-write, and releases; the next request then sees the
-    # committed result and is refused (or accepted) by the existing
-    # ``compute_transition`` / ``assert_closes_thread_rule`` rules with
-    # no new error type introduced.
-    #
-    # ``session.refresh(..., with_for_update=True)``, not a bare
-    # ``SELECT FOR UPDATE``, because the caller has already loaded this
-    # ORM instance (``fetch_thread_or_raise``). A second ``select()``
-    # would take the row lock but hand back the identity-map instance
-    # with its stale attributes still in place -- ``populate_existing``
-    # off, no attribute merge -- so the lock would be held while
-    # ``thread.status`` remained the pre-race value the race exists to
-    # invalidate. ``refresh`` reloads the attributes as part of the
-    # locking read; that reload is what makes the lock load-bearing.
-    #
-    # The single choke point matters. ``post_message_in_session`` is the
-    # only path that writes a msg to an existing thread (open_thread
-    # constructs a fresh row and has no competitor), so one line here
-    # covers every write route; a per-caller ``FOR UPDATE`` on the outer
-    # ``fetch_thread_or_raise`` would still be correct today but would
-    # lose the guarantee the first time a new caller forgot to add it.
-    # ``git grep with_for_update`` returning exactly one hit is how a
-    # reviewer can see that guarantee has not drifted.
-    #
-    # Lock order across the transaction is row(thread) -> advisory
-    # (project) -- consistent for every writer (the allocator takes the
-    # advisory lock; nothing takes them in the reverse order), so this
-    # cannot deadlock. READ COMMITTED is assumed; on REPEATABLE READ or
-    # SERIALIZABLE the refresh would either read the same snapshot
-    # (defeating the fix) or raise a 40001 serialization failure at
-    # lock time, and this design would need to be revisited.
-    await session.refresh(thread, with_for_update=True)
+    # The one place a per-thread row lock is taken -- see ``lock_thread``
+    # for why it is a reload and why it lives at this single call path.
+    await lock_thread(session, thread)
 
     # Refuse writes into a resolved thread. Runs immediately after the
     # refresh -- and only after -- so `thread.status` reflects the newest
@@ -202,6 +241,8 @@ async def post_message_in_session(
         role=role,
         next_participant=next_participant,
         disposition=disposition,
+        authenticated_principal=authenticated_principal,
+        relay_origin=relay_origin,
     )
     session.add(msg_orm)
     # The thread's activity sort key. This is the *only* place a msg is added
