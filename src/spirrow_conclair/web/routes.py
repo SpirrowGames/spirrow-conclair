@@ -45,6 +45,7 @@ from spirrow_conclair.schemas import (
     SetControlRequest,
     ThreadStatus,
 )
+from spirrow_conclair.schemas.principal import PRINCIPAL_FIELDS
 from spirrow_conclair.web.deps import get_templates
 from spirrow_conclair.web.forms import parse_csv
 
@@ -239,6 +240,8 @@ async def control_set(
     # `actor` because that is what the record is: who says they did this.
     author: Annotated[str, Form()] = "",
 ) -> HTMLResponse:
+    if (refused := await _principal_field_flash(request)) is not None:
+        return refused
     try:
         body = SetControlRequest(state=state, actor=author)  # type: ignore[arg-type]
     except ValidationError:
@@ -644,6 +647,36 @@ def _gated_claim_flash(request: Request, supplied: list[str]) -> HTMLResponse:
     )
 
 
+async def _principal_field_flash(request: Request) -> HTMLResponse | None:
+    """422 flash if the form carries a principal field, else None.
+
+    The form handlers declare their fields, so an undeclared
+    ``authenticated_principal`` / ``relay_origin`` would otherwise be
+    dropped without a word -- the same failure ``_gated_claim_flash`` exists
+    to prevent. Only the UDS principal app records a principal
+    (T-conclair-relay-principal-surface v1 §3, msg-027). A 422 rather than
+    the usual 200 flash because this is the one refusal the design fixes to
+    a status code. Pinned by
+    ``tests/integration/test_principal_surface.py::test_web_form_refuses_principal_fields``.
+    """
+    form = await request.form()
+    supplied = [key for key in PRINCIPAL_FIELDS if key in form]
+    if not supplied:
+        return None
+    return _render(
+        request,
+        "partials/flash.html",
+        {
+            "error_type": "PrincipalFieldForbidden",
+            "error": (
+                "authenticated_principal / relay_origin はこの経路では送れません。"
+            ),
+            "details": {"fields": supplied},
+        },
+        status_code=422,
+    )
+
+
 def _gated_claims(**fields: str) -> list[str]:
     """Names of the supplied claim fields, in declaration order."""
     return [name for name in _GATED_CLAIM_FIELDS if fields.get(name)]
@@ -666,6 +699,8 @@ async def threads_open(
     commit_ref: Annotated[str, Form()] = "",
     role: Annotated[str, Form()] = "",
 ) -> HTMLResponse:
+    if (refused := await _principal_field_flash(request)) is not None:
+        return refused
     supplied = _gated_claims(role=role)
     if supplied:
         return _gated_claim_flash(request, supplied)
@@ -719,6 +754,8 @@ async def messages_post(
     owner_override_reason: Annotated[str, Form()] = "",
     naysayer_override_reason: Annotated[str, Form()] = "",
 ) -> HTMLResponse:
+    if (refused := await _principal_field_flash(request)) is not None:
+        return refused
     supplied = _gated_claims(
         role=role,
         owner_override_reason=owner_override_reason,
@@ -781,6 +818,8 @@ async def threads_close(
     owner_override_reason: Annotated[str, Form()] = "",
     naysayer_override_reason: Annotated[str, Form()] = "",
 ) -> HTMLResponse:
+    if (refused := await _principal_field_flash(request)) is not None:
+        return refused
     supplied = _gated_claims(
         role=role,
         owner_override_reason=owner_override_reason,

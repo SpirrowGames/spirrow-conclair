@@ -1,7 +1,7 @@
 """message_idempotency_keys: keyed chatroom posts (T-conclair-chatroom-post-idempotency-key)
 
-Revision ID: 0013
-Revises: 0012
+Revision ID: 0014
+Revises: 0013
 Create Date: 2026-12-09
 
 One row per ``(project, thread_id, idempotency_key)``, written by
@@ -16,8 +16,11 @@ One row per ``(project, thread_id, idempotency_key)``, written by
 No column is added to ``messages``: un-keyed rows and every existing read
 path are untouched.
 
-**Numbering.** T-conclair-relay-principal-surface also plans a 0013. Whichever
-merges second renumbers itself (its ``revision`` / ``down_revision``).
+**Numbering.** Written as 0013; T-conclair-relay-principal-surface (PR #43,
+``0013_messages_authenticated_principal``) merged first and took 0013, so this
+revision is 0014 on top of it. The file keeps its original name because a
+rename removes a path, which this lane does not do; alembic orders by
+``revision`` / ``down_revision``, not by file name.
 
 **Rolling back.** ``downgrade()`` drops the table. Nothing references it; the
 msgs it pointed at stay, and only their retry protection is lost.
@@ -29,8 +32,8 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision = "0013"
-down_revision = "0012"
+revision = "0014"
+down_revision = "0013"
 branch_labels = None
 depends_on = None
 

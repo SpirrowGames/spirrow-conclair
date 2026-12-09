@@ -769,7 +769,7 @@ FOR UPDATE がかかる。同じ project 内の thread 終了操作と HOLD/RESU
 
 出典: spirrow-magickit `T-unit4-turn-request-idempotency` msg-2292 / 2294 / 2326 / 2327、
 本 repo の `T-conclair-chatroom-post-idempotency-key` msg-022 / 024。実装は
-`services/idempotency.py`、保存は `message_idempotency_keys` (alembic 0013、
+`services/idempotency.py`、保存は `message_idempotency_keys` (alembic 0014、
 PK `(project, thread_id, idempotency_key)`、投稿と同じトランザクション)。
 
 **POST `.../messages`** に省略可能な 2 項目を足す。`idempotency_key` が無ければ従来と同じ動き
