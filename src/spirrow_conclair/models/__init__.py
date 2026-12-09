@@ -12,6 +12,9 @@ class Base(DeclarativeBase):
 from spirrow_conclair.models.agent_session import AgentSession  # noqa: E402, F401
 from spirrow_conclair.models.digest import ThreadDigest  # noqa: E402, F401
 from spirrow_conclair.models.event import ChatroomEvent  # noqa: E402, F401
+from spirrow_conclair.models.idempotency_key import (  # noqa: E402, F401
+    MessageIdempotencyKey,
+)
 from spirrow_conclair.models.message import Message  # noqa: E402, F401
 from spirrow_conclair.models.project_control import (  # noqa: E402, F401
     ProjectControl,
@@ -26,6 +29,7 @@ __all__ = [
     "AgentSession",
     "Thread",
     "Message",
+    "MessageIdempotencyKey",
     "ChatroomEvent",
     "ActorReadCursor",
     "ThreadDigest",

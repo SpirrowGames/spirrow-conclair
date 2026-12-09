@@ -134,6 +134,7 @@ tests/
 | `GET /health` | 死活確認 (DB SELECT 1) |
 | `POST /v1/projects/{p}/threads` | thread + propose msg を新規作成 |
 | `POST /v1/projects/{p}/threads/{tid}/messages` | msg post + 自動 status transition |
+| `POST /v1/projects/{p}/threads/{tid}/messages/replay-check` | 冪等 key の照会 (読み取り専用、`api-design.md` §3.11) |
 | `POST /v1/projects/{p}/threads/{tid}/close` | owner-only shortcut for type=decide+closes_thread |
 | `GET /v1/projects/{p}/threads` | thread 一覧 (status / owner filter, pagination) |
 | `GET /v1/projects/{p}/threads/{tid}` | thread + msgs (mode=full|summary, 任意 `include_digest`) |

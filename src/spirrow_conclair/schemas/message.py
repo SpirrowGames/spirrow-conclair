@@ -300,6 +300,16 @@ class PostMessageRequest(BaseModel):
     # keeps its close out of the issue list without claiming to know why it
     # was allowed. See `services.close_sanction`.
     close_sanction: CloseSanction | None = None
+    # Optional retry key (T-conclair-chatroom-post-idempotency-key). Omitted
+    # -> exactly the pre-existing behaviour. Supplied -> the first post with
+    # this key in this thread is written and remembered; a retry carrying the
+    # same request and body gets the stored msg back (`replayed: true`), and
+    # anything else under the same key is a 409. See `services.idempotency`.
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=200)
+    # The caller's original request (Magickit's `chatroom_post_message`
+    # arguments minus `idempotency_key`), when the body is a rewrite of it.
+    # Omitted -> the body itself is the request. Ignored without a key.
+    idempotency_request: dict[str, Any] | None = None
 
 
 class PostMessageResponse(BaseModel):
@@ -307,6 +317,53 @@ class PostMessageResponse(BaseModel):
 
     msg: Message
     thread_status_changed_to: str | None = None
+    # True when the msg was not written by this call but returned from an
+    # earlier post with the same idempotency key.
+    replayed: bool = False
+
+
+class ReplayCheckRequest(BaseModel):
+    """Read-only lookup: was a post with this key and request already written?
+
+    A POST only because the request object travels in the body; it writes
+    nothing. The hash is computed here, so it has exactly one implementation.
+    """
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    idempotency_key: str = Field(min_length=1, max_length=200)
+    idempotency_request: dict[str, Any]
+
+
+class ReplayCheckMatch(BaseModel):
+    """What a replay's authority check needs, and nothing else (no content).
+
+    All five keys are always present; ``null`` is a value, not an omission.
+    ``owner_override`` is what was *recorded* (true only when the override
+    actually applied, i.e. the author was not the owner), and
+    ``close_sanction_kind`` is null when no sanction was recorded (every
+    owner close, every non-close).
+    """
+
+    msg_id: str
+    author: str
+    closes_thread: str | None
+    owner_override: bool
+    close_sanction_kind: str | None
+
+
+class ReplayCheckMatchResponse(BaseModel):
+    # `extra="forbid"` on both arms keeps the response union from reading one
+    # shape as the other.
+    model_config = ConfigDict(extra="forbid")
+
+    match: ReplayCheckMatch
+
+
+class ReplayCheckAbsentResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    absent: Literal[True] = True
 
 
 class CloseThreadRequest(BaseModel):
