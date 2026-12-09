@@ -140,7 +140,8 @@ async def test_relay_writes_one_report_with_header(client: AsyncClient, uds: Asy
     # The principal read back matches the surface that wrote each msg.
     origin_view = (await client.get(f"/v1/projects/{PROJECT}/threads/T-O")).json()
     by_id = {m["msg_id"]: m for m in origin_view["messages"]}
-    assert by_id["msg-1"]["authenticated_principal"] is None  # TCP open
+    propose = next(m for m in origin_view["messages"] if m["type"] == "propose")
+    assert propose["authenticated_principal"] is None  # TCP open
     assert by_id[head]["authenticated_principal"] == HUMAN  # UDS post
 
 
@@ -523,12 +524,15 @@ async def test_opposite_direction_relays_do_not_deadlock(
     head_a = await _uds_post(uds, "T-A", refs=["T-B"])
     head_b = await _uds_post(uds, "T-B", refs=["T-A"])
     results = await asyncio.wait_for(
+        # Fresh coroutines per call: repeating one coroutine object makes
+        # gather await it once and copy the result (measured on CI, #43).
         asyncio.gather(
-            *(
-                _relay(uds, head_a, origin="T-A", target="T-B"),
-                _relay(uds, head_b, origin="T-B", target="T-A"),
-            )
-            * 3
+            *[
+                _relay(uds, head_a, origin="T-A", target="T-B")
+                if i % 2 == 0
+                else _relay(uds, head_b, origin="T-B", target="T-A")
+                for i in range(6)
+            ]
         ),
         30,
     )
