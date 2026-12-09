@@ -207,7 +207,12 @@ async def test_trigger_refuses_filling_in_null_principal(
     with pytest.raises(DBAPIError, match="cannot be filled in later"):
         async with db_session.begin():
             await db_session.execute(
-                text(f"UPDATE messages SET {assignment} WHERE project = :p AND msg_id = 'msg-1'"),
+                # T-DB's only msg is its propose; msg ids are zero-padded
+                # (`msg-001`), so select it by thread rather than by id.
+                text(
+                    f"UPDATE messages SET {assignment} "
+                    "WHERE project = :p AND thread_id = 'T-DB'"
+                ),
                 {"p": PROJECT},
             )
 
@@ -221,9 +226,9 @@ async def test_trigger_leaves_null_principal_rows_updatable(
         await db_session.execute(
             text(
                 "UPDATE messages SET references_threads = '[\"T-X\"]'::jsonb "
-                "WHERE project = :p AND msg_id = 'msg-1'"
+                "WHERE project = :p AND thread_id = 'T-DB'"
             ),
             {"p": PROJECT},
         )
     view = await client.get(f"/v1/projects/{PROJECT}/threads/T-DB")
-    assert view.json()["messages"][0]["references_threads"] == ["T-X"]
+    assert [m["references_threads"] for m in view.json()["messages"]] == [["T-X"]]
