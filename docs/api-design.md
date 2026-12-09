@@ -792,6 +792,8 @@ thread がもう resolved のため)。
 | key の行なし、明示的な要求が投稿と合わない (`author` / `msg_type`↔`type` / `closes_thread` / `next_participant` の欠落・不一致、`content` が要求の `content` で始まらない、disposition が owner fallback 以外で違う) | 422 `IdempotencyRequestMismatch` (`details.field`) |
 | key の行なし、それ以外 | 従来どおりの検査を通して書き、key の行も書く |
 
+hash の対象 (`idempotency_request` の `Any` の値・ネストしたキーを含む) に対になっていないサロゲート (JSON の `"\ud800"`) があると UTF-8 にできないため、hash の前に 422 `IdempotencyUnencodable` (`details.path` = JSON パスのみ、値は返さない) で拒否する。replay-check も同じで、key の行の有無に関係なく 422 になる。型が `str` の項目 (`content` など) は、その前にスキーマ検証で 422 になる。
+
 **POST `.../messages/replay-check`** — body `{idempotency_key, idempotency_request}`。読み取り専用
 (何も書かない)。`request_hash` だけで照合する。
 

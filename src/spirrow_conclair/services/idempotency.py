@@ -42,7 +42,10 @@ from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from spirrow_conclair.exceptions import ChatroomIdempotencyRequestMismatchError
+from spirrow_conclair.exceptions import (
+    ChatroomIdempotencyRequestMismatchError,
+    ChatroomIdempotencyUnencodableError,
+)
 from spirrow_conclair.models import MessageIdempotencyKey
 from spirrow_conclair.schemas.message import Disposition, PostMessageRequest
 
@@ -72,8 +75,54 @@ BODY_HASH_EXCLUDE: frozenset[str] = frozenset(
 _DISPOSITION = TypeAdapter(Disposition)
 
 
+def _is_unicode_scalar_string(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def assert_utf8_encodable(obj: Any, path: str = "$") -> None:
+    """Refuse a string anywhere in ``obj`` (dict keys included) with no UTF-8 form.
+
+    An escaped unpaired surrogate (``"\\ud800"``) is valid JSON and decodes
+    to a Python ``str``, but ``str.encode("utf-8")`` raises on it. Raises
+    :class:`ChatroomIdempotencyUnencodableError` (422) naming the JSON path
+    only. Nested values, list items and keys are all covered: pinned by
+    ``tests/unit/test_idempotency.py::test_canonical_hash_refuses_unpaired_surrogate``.
+    """
+    if isinstance(obj, str):
+        if not _is_unicode_scalar_string(obj):
+            raise ChatroomIdempotencyUnencodableError(
+                "a value to be hashed for the idempotency key contains an "
+                "unpaired surrogate and has no UTF-8 encoding",
+                details={"path": path},
+            )
+    elif isinstance(obj, dict):
+        for key, value in obj.items():
+            key_path = f"{path}.<key>"
+            if isinstance(key, str):
+                if not _is_unicode_scalar_string(key):
+                    raise ChatroomIdempotencyUnencodableError(
+                        "a key to be hashed for the idempotency key contains an "
+                        "unpaired surrogate and has no UTF-8 encoding",
+                        details={"path": key_path},
+                    )
+                key_path = f"{path}[{json.dumps(key)}]"
+            assert_utf8_encodable(value, key_path)
+    elif isinstance(obj, (list, tuple)):
+        for index, item in enumerate(obj):
+            assert_utf8_encodable(item, f"{path}[{index}]")
+
+
 def canonical_hash(obj: Any) -> str:
-    """sha256 hex of ``obj`` as sorted-key compact JSON (UTF-8, no escaping)."""
+    """sha256 hex of ``obj`` as sorted-key compact JSON (UTF-8, no escaping).
+
+    Refuses an unencodable string with a 422 before hashing
+    (:func:`assert_utf8_encodable`).
+    """
+    assert_utf8_encodable(obj)
     text = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 

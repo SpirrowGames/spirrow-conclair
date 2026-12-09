@@ -22,6 +22,7 @@ These map onto HTTP status codes in the FastAPI exception handlers
 | ChatroomSummonStateError     | 409       | summon_conflict / _mismatch / _thread_not_open |
 | ChatroomIdempotencyKeyReusedError | 409  | idempotency key reused for a different post |
 | ChatroomIdempotencyRequestMismatchError | 422 | idempotency_request disagrees with the body |
+| ChatroomIdempotencyUnencodableError | 422 | keyed post / replay-check value not UTF-8 encodable |
 | ChatroomDBError              | 500       | unexpected DB-level failure        |
 
 Not every class above has its own handler: the set registered in
@@ -260,6 +261,20 @@ class ChatroomIdempotencyRequestMismatchError(ChatroomUnprocessableError):
     """
 
     error_type = "IdempotencyRequestMismatch"
+
+
+class ChatroomIdempotencyUnencodableError(ChatroomUnprocessableError):
+    """A value to be hashed for an idempotency key is not UTF-8 encodable (422).
+
+    Envelope ``error_type = "IdempotencyUnencodable"``. JSON lets a string
+    carry an escaped unpaired surrogate (``"\\ud800"``); Python decodes it,
+    but it has no UTF-8 encoding, so it cannot be hashed. Raised by
+    ``services.idempotency.canonical_hash`` before hashing, on both the keyed
+    post route and the replay-check. ``details`` names only the JSON path of
+    the offending key or value, never the value.
+    """
+
+    error_type = "IdempotencyUnencodable"
 
 
 class ChatroomDBError(ChatroomError):

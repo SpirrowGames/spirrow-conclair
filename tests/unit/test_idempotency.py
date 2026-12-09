@@ -7,17 +7,20 @@ the request/body split and the first-write cross-check, which need no DB.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from spirrow_conclair.api.error_handlers import register_error_handlers
 from spirrow_conclair.exceptions import (
     ChatroomIdempotencyKeyReusedError,
     ChatroomIdempotencyRequestMismatchError,
+    ChatroomIdempotencyUnencodableError,
     ChatroomIntegrityError,
     ChatroomUnprocessableError,
 )
@@ -62,6 +65,47 @@ def _body(**overrides: Any) -> PostMessageRequest:
     data: dict[str, Any] = {"type": "report", "author": "alice", "content": "hello"}
     data.update(overrides)
     return PostMessageRequest(**data)
+
+
+@pytest.mark.parametrize(
+    ("obj", "path"),
+    [
+        ("\ud800", "$"),
+        ({"extra": "\ud800"}, '$["extra"]'),
+        ({"a": {"b": ["ok", "x\udfff"]}}, '$["a"]["b"][1]'),
+        ({"\ud800": "v"}, "$.<key>"),
+    ],
+)
+def test_canonical_hash_refuses_unpaired_surrogate(obj: Any, path: str) -> None:
+    with pytest.raises(ChatroomIdempotencyUnencodableError) as exc:
+        svc.canonical_hash(obj)
+    assert exc.value.details == {"path": path}
+
+
+def test_canonical_hash_accepts_paired_surrogates_and_non_ascii() -> None:
+    svc.canonical_hash({"emoji": "\U0001f600", "jp": "\u3042"})
+
+
+def test_build_claim_refuses_surrogate_in_request() -> None:
+    # FastAPI decodes the body with json.loads and validates the Python
+    # object. The `Any` values of `idempotency_request` keep a lone surrogate
+    # through that validation, so build_claim must refuse it itself.
+    req = PostMessageRequest.model_validate(
+        json.loads(
+            '{"type":"report","author":"a","content":"hi","idempotency_key":"k",'
+            '"idempotency_request":{"extra":"\\ud800"}}'
+        )
+    )
+    with pytest.raises(ChatroomIdempotencyUnencodableError):
+        svc.build_claim(req)
+
+
+def test_typed_str_fields_already_refuse_a_surrogate() -> None:
+    # The body's `str` fields (content etc.) never reach the hash with one.
+    with pytest.raises(ValidationError):
+        PostMessageRequest.model_validate(
+            json.loads('{"type":"report","author":"a","content":"\\ud800","idempotency_key":"k"}')
+        )
 
 
 def test_no_key_means_no_claim() -> None:
@@ -271,6 +315,10 @@ def probe() -> TestClient:
     def _reused() -> None:
         raise ChatroomIdempotencyKeyReusedError("x", details={"idempotency_key": "k"})
 
+    @app.get("/unencodable")
+    def _unencodable() -> None:
+        svc.canonical_hash({"extra": "\ud800"})
+
     @app.get("/mismatch")
     def _mismatch() -> None:
         _check(_req(), author="mallory")
@@ -291,6 +339,14 @@ def test_request_mismatch_is_422_with_exact_error_type(probe: TestClient) -> Non
     assert res.status_code == 422
     assert res.json()["error_type"] == "IdempotencyRequestMismatch"
     assert res.json()["details"] == {"field": "author"}
+
+
+def test_unencodable_is_422_with_exact_error_type(probe: TestClient) -> None:
+    assert issubclass(ChatroomIdempotencyUnencodableError, ChatroomUnprocessableError)
+    res = probe.get("/unencodable")
+    assert res.status_code == 422
+    assert res.json()["error_type"] == "IdempotencyUnencodable"
+    assert res.json()["details"] == {"path": '$["extra"]'}
 
 
 # ---------------------------------------------------------------------------

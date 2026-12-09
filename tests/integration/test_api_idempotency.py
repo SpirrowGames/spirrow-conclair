@@ -8,6 +8,7 @@ msg-2294 §3 B, 12-18 added on this thread.
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -231,6 +232,68 @@ async def test_missing_fixed_field_in_request_is_422(client: AsyncClient) -> Non
     r = await _post(client, _report("hello", idempotency_key="k1", idempotency_request=req))
     assert r.status_code == 422, r.text
     assert r.json()["details"] == {"field": "next_participant"}
+
+
+async def _post_raw(client: AsyncClient, raw: str, path: str) -> Response:
+    # json.dumps' default ensure_ascii keeps a lone surrogate as the escape
+    # "\\ud800", which is valid JSON; httpx's json= would try to UTF-8
+    # encode it client-side and fail before sending.
+    return await client.post(
+        f"/v1/projects/{P}/threads/T-1/messages{path}",
+        content=raw.encode("ascii"),
+        headers={"content-type": "application/json"},
+    )
+
+
+async def test_keyed_post_with_unpaired_surrogate_in_request_is_422(
+    client: AsyncClient, session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    await _open(client)
+    before = await _counts(session_factory)
+    body = _report(
+        "hello",
+        idempotency_key="k1",
+        idempotency_request=_magickit_request("hello", extra="\ud800"),
+    )
+    r = await _post_raw(client, json.dumps(body), "")
+    assert '"\\ud800"' in json.dumps(body)
+    assert r.status_code == 422, r.text
+    assert r.json()["error_type"] == "IdempotencyUnencodable"
+    assert r.json()["details"] == {"path": '$["extra"]'}
+    assert await _counts(session_factory) == before
+
+
+async def test_keyed_post_with_unpaired_surrogate_in_content_is_422(
+    client: AsyncClient, session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    # Refused by schema validation of the typed `content` field, before the
+    # route body (and the hash) runs.
+    await _open(client)
+    before = await _counts(session_factory)
+    r = await _post_raw(client, json.dumps(_report("hi \udfff", idempotency_key="k1")), "")
+    assert r.status_code == 422, r.text
+    assert await _counts(session_factory) == before
+
+
+@pytest.mark.parametrize("stored", [True, False])
+async def test_replay_check_unpaired_surrogate_is_422(client: AsyncClient, stored: bool) -> None:
+    await _open(client)
+    if stored:
+        r = await _post(
+            client,
+            _report("hello", idempotency_key="k1", idempotency_request=_magickit_request("hello")),
+        )
+        assert r.status_code == 201, r.text
+    raw = json.dumps(
+        {
+            "idempotency_key": "k1",
+            "idempotency_request": _magickit_request("hello", nested={"\ud800": 1}),
+        }
+    )
+    r = await _post_raw(client, raw, "/replay-check")
+    assert r.status_code == 422, r.text
+    assert r.json()["error_type"] == "IdempotencyUnencodable"
+    assert r.json()["details"] == {"path": '$["nested"].<key>'}
 
 
 # ---------------------------------------------------------------------------

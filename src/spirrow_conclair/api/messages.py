@@ -482,7 +482,11 @@ async def replay_check(
     a direct caller passes its body minus ``idempotency_key`` /
     ``idempotency_request`` / ``timestamp``. Writing nothing is pinned by
     ``tests/integration/test_api_idempotency.py::test_replay_check_writes_nothing``.
+    A request that cannot be hashed (an unpaired surrogate) is a 422 whether
+    or not the key is stored:
+    ``tests/integration/test_api_idempotency.py::test_replay_check_unpaired_surrogate_is_422``.
     """
+    idempotency_svc.assert_utf8_encodable(body.idempotency_request)
     async with session.begin():
         thread = await integrity_svc.fetch_thread_or_raise(
             session, project=project, thread_id=thread_id
