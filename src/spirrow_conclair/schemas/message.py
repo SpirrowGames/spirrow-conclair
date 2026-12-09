@@ -12,6 +12,7 @@ from spirrow_conclair.schemas.disposition_vocab import (
     DispositionArm,
     DispositionFallbackReason,
 )
+from spirrow_conclair.schemas.principal import refuse_principal_fields
 from spirrow_conclair.schemas.thread import Thread
 
 MessageType = Literal[
@@ -253,10 +254,21 @@ class Message(BaseModel):
     disposition: Disposition | dict[str, Any] | None = Field(
         default=None, union_mode="left_to_right"
     )
+    # Who authenticated the write; NULL for every TCP write (migration 0013).
+    # Additive response fields: compatibility with a client that refuses
+    # unknown fields has not been verified (msg-031 Obj-3-2).
+    authenticated_principal: str | None = None
+    # Server-built provenance of a relayed msg; NULL otherwise.
+    relay_origin: dict[str, Any] | None = None
 
 
 class PostMessageRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_principal_fields(cls, data: Any) -> Any:
+        return refuse_principal_fields(data)
 
     type: MessageType
     author: str = Field(min_length=1, max_length=200)
@@ -311,6 +323,11 @@ class PostMessageResponse(BaseModel):
 
 class CloseThreadRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_principal_fields(cls, data: Any) -> Any:
+        return refuse_principal_fields(data)
 
     summary_content: str = Field(min_length=1)
     author: str = Field(min_length=1, max_length=200)

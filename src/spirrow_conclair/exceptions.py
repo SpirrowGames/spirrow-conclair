@@ -13,6 +13,12 @@ These map onto HTTP status codes in the FastAPI exception handlers
 | ChatroomThreadResolvedError  | 409       | write into a resolved thread       |
 | ChatroomUnprocessableError   | 422       | request evidence fails a DB check  |
 | ChatroomInvalidArgumentError | 422       | blank Summon field (invalid_argument) |
+| ChatroomPrincipalFieldForbiddenError | 422 | principal field on the TCP surface |
+| ChatroomPrincipalInvalidError | 422     | UDS write without a well-formed principal |
+| ChatroomRelayUnprocessableError | 422   | relay request refused before any read |
+| ChatroomRelayPermissionError | 403      | relay / principal not allowed       |
+| ChatroomRelayStateError      | 409      | relay refused by origin/target state |
+| ChatroomRelayHeaderError     | 500      | server-built relay header not one line |
 | ChatroomSummonStateError     | 409       | summon_conflict / _mismatch / _thread_not_open |
 | ChatroomDBError              | 500       | unexpected DB-level failure        |
 
@@ -150,6 +156,65 @@ class ChatroomInvalidArgumentError(ChatroomUnprocessableError):
     error_type = "invalid_argument"
 
 
+class ChatroomPrincipalFieldForbiddenError(ChatroomUnprocessableError):
+    """A TCP write carried ``authenticated_principal`` or ``relay_origin`` (422).
+
+    Only the UDS principal app may record a principal, and only the server
+    builds ``relay_origin`` (T-conclair-relay-principal-surface v1 §3,
+    msg-027). On the TCP surface those keys are refused rather than dropped:
+    silently ignoring them would let a caller believe it had authenticated a
+    write that is stored with a NULL principal.
+
+    Envelope: ``error_type = "PrincipalFieldForbidden"``, ``details =
+    {"fields": [...]}`` -- the forbidden keys the request carried, in a
+    fixed order. Pinned by
+    ``tests/unit/test_principal_field_forbidden.py``.
+    """
+
+    error_type = "PrincipalFieldForbidden"
+
+
+class ChatroomPrincipalInvalidError(ChatroomUnprocessableError):
+    """A UDS write whose ``authenticated_principal`` is missing or malformed.
+
+    Envelope ``error_type = "PrincipalInvalid"``. T-conclair-relay-principal-
+    surface v1 §2 (msg-027).
+    """
+
+    error_type = "PrincipalInvalid"
+
+
+class _CodedErrorMixin:
+    """``code`` becomes both ``error_type`` and ``details.code``.
+
+    The same shape as ``ChatroomSummonStateError``: the relay codes
+    (``RelayStaleHead`` ...) are the wire contract, and the HTTP status comes
+    from the parent class through the MRO walk of the registered handlers.
+    """
+
+    def __init__(
+        self, code: str, message: str, *, details: dict[str, Any] | None = None
+    ) -> None:
+        super().__init__(message, details={"code": code, **(details or {})})  # type: ignore[call-arg]
+        self.error_type = code
+
+
+class ChatroomRelayUnprocessableError(_CodedErrorMixin, ChatroomUnprocessableError):
+    """Relay refused on the request alone (422): ``RelayIdentifierNotRepresentable``,
+    ``RelayMarkerInBody``."""
+
+
+class ChatroomRelayPermissionError(_CodedErrorMixin, ChatroomPermissionError):
+    """Relay or principal not allowed (403): ``RelayRoleNotAllowed``,
+    ``RelayPrincipalNotAllowed``, ``RelayTargetNotReferenced``,
+    ``RelayPrincipalScope``."""
+
+
+class ChatroomRelayStateError(_CodedErrorMixin, ChatroomStateError):
+    """Relay refused by thread state (409): ``RelayOriginTerminal``,
+    ``RelayStaleHead``, ``RelayNotYourTurn``, ``RelayDuplicate``."""
+
+
 class ChatroomSummonStateError(ChatroomStateError):
     """A Summon write refused by the current state (409).
 
@@ -169,3 +234,11 @@ class ChatroomSummonStateError(ChatroomStateError):
 
 class ChatroomDBError(ChatroomError):
     """Unexpected DB-level error (wraps underlying SQLAlchemy / asyncpg failures)."""
+
+
+class ChatroomRelayHeaderError(_CodedErrorMixin, ChatroomDBError):
+    """The server-built relay header is not a single line (500).
+
+    Unreachable while the identifier checks hold; it is the last guard
+    before a multi-line header could be stored (msg-027 §4.8).
+    """

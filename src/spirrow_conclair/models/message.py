@@ -85,6 +85,21 @@ class Message(Base):
     disposition: Mapped[dict[str, Any] | None] = mapped_column(
         JSONB(none_as_null=True), nullable=True
     )
+    # Who authenticated this write (``google:<email>`` / ``tailnet:<node>``),
+    # recorded only by the UDS principal app (``principal_app``); NULL for
+    # every TCP write and every row before migration 0013. Never compared
+    # with ``author`` (ADR-2026-05-27-09 D-4) -- the two answer different
+    # questions. Immutable once set, and a NULL here cannot be filled in
+    # later (trigger ``messages_principal_immutable``, migration 0013).
+    authenticated_principal: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Server-built provenance of a relayed msg: ``{kind, project, thread_id,
+    # head_msg_id, persona}``. Set only by the relay route; a client cannot
+    # send it on any surface. ``none_as_null`` for the same reason as
+    # ``disposition``: a Python None must be SQL NULL or the CHECKs below
+    # and the partial UNIQUE index would see a JSON ``null``.
+    relay_origin: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
 
     __table_args__ = (
         PrimaryKeyConstraint("project", "msg_id", name="messages_pkey"),
@@ -147,6 +162,28 @@ class Message(Base):
             "closes_thread IS NULL OR disposition IS NULL "
             "OR COALESCE(disposition->>'kind', '') = 'done'",
             name="messages_disposition_close_check",
+        ),
+        # Migration 0013. A relay row names its principal, and its
+        # provenance is an object. Mirrors of the literal SQL there.
+        CheckConstraint(
+            "relay_origin IS NULL OR authenticated_principal IS NOT NULL",
+            name="messages_relay_origin_principal_check",
+        ),
+        CheckConstraint(
+            "relay_origin IS NULL OR jsonb_typeof(relay_origin) = 'object'",
+            name="messages_relay_origin_shape_check",
+        ),
+        # One relay per (origin thread, head, target thread). ``project`` is
+        # both the origin's and the target's project. The relay route maps
+        # a collision on this index to 409 ``RelayDuplicate``.
+        Index(
+            "uq_messages_relay_post",
+            "project",
+            text("(relay_origin->>'thread_id')"),
+            text("(relay_origin->>'head_msg_id')"),
+            "thread_id",
+            unique=True,
+            postgresql_where=text("relay_origin->>'kind' = 'post'"),
         ),
         Index("idx_messages_thread", "project", "thread_id"),
         # Covers the inbox's per-thread unread count (`GET /unread`): the
