@@ -765,6 +765,51 @@ FOR UPDATE がかかる。同じ project 内の thread 終了操作と HOLD/RESU
 
 ---
 
+### 3.11 冪等な投稿 — `idempotency_key` / POST `.../messages/replay-check`
+
+出典: spirrow-magickit `T-unit4-turn-request-idempotency` msg-2292 / 2294 / 2326 / 2327、
+本 repo の `T-conclair-chatroom-post-idempotency-key` msg-022 / 024。実装は
+`services/idempotency.py`、保存は `message_idempotency_keys` (alembic 0014、
+PK `(project, thread_id, idempotency_key)`、投稿と同じトランザクション)。
+
+**POST `.../messages`** に省略可能な 2 項目を足す。`idempotency_key` が無ければ従来と同じ動き
+(`idempotency_request` だけ送っても無視)。応答に `replayed: bool` (既定 `false`) を足す。
+
+- `idempotency_request` あり (Magickit): 要求 = 渡されたオブジェクトそのもの。
+  `idempotency_key` / `timestamp` / `settled_head_msg_id` を含めば 422。
+- `idempotency_request` なし (直接呼び出し): 要求 = body から `idempotency_key` /
+  `idempotency_request` / `timestamp` を除いたもの (`exclude_unset`)。`request_hash == body_hash`。
+- hash = `sha256(json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False))`。
+  値を同じとみなす規則は無い (null と "" 、省略と null は別)。
+
+key は thread の行ロック直後、`assert_thread_writable` より**前**に引く (close 成功後の再送は
+thread がもう resolved のため)。
+
+| 状況 | 結果 |
+|---|---|
+| key の行あり、`request_hash` と `body_hash` が両方一致 | 201 + 保存済み msg + `replayed: true`。何も書かない |
+| key の行あり、どちらか不一致 | 409 `IdempotencyKeyReused` |
+| key の行なし、明示的な要求が投稿と合わない (`author` / `msg_type`↔`type` / `closes_thread` / `next_participant` の欠落・不一致、`content` が要求の `content` で始まらない、disposition が owner fallback 以外で違う) | 422 `IdempotencyRequestMismatch` (`details.field`) |
+| key の行なし、それ以外 | 従来どおりの検査を通して書き、key の行も書く |
+
+hash の対象 (`idempotency_request` の `Any` の値・ネストしたキーを含む) に対になっていないサロゲート (JSON の `"\ud800"`) があると UTF-8 にできないため、hash の前に 422 `IdempotencyUnencodable` (`details.path` = JSON パスのみ、値は返さない) で拒否する。replay-check も同じで、key の行の有無に関係なく 422 になる。型が `str` の項目 (`content` など) は、その前にスキーマ検証で 422 になる。
+
+**POST `.../messages/replay-check`** — body `{idempotency_key, idempotency_request}`。読み取り専用
+(何も書かない)。`request_hash` だけで照合する。
+
+| ケース | 応答 |
+|---|---|
+| key の行なし | 200 `{"absent": true}` |
+| `request_hash` 一致 | 200 `{"match": {msg_id, author, closes_thread, owner_override, close_sanction_kind}}` (5 キー常に有り、本文は返さない) |
+| `request_hash` 不一致 | 409 `IdempotencyKeyReused` |
+| thread が無い | 404 |
+
+`owner_override` は `post_message` event に**記録された**値 (author ≠ owner で override が実際に
+効いたときだけ `true`)、`close_sanction_kind` は記録された sanction の kind、無ければ `null`
+(owner の close と close でない投稿はいつも `null`)。
+
+---
+
 ## 4. pydantic schema 設計指針
 
 `src/spirrow_conclair/schemas/` 配下:

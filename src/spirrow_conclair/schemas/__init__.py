@@ -29,6 +29,10 @@ from spirrow_conclair.schemas.message import (
     MessageType,
     PostMessageRequest,
     PostMessageResponse,
+    ReplayCheckAbsentResponse,
+    ReplayCheckMatch,
+    ReplayCheckMatchResponse,
+    ReplayCheckRequest,
 )
 from spirrow_conclair.schemas.project import (
     ProjectSummary,
@@ -89,6 +93,10 @@ __all__ = [
     "ProjectSummary",
     "ProjectSummaryListResponse",
     "PutThreadDigestRequest",
+    "ReplayCheckAbsentResponse",
+    "ReplayCheckMatch",
+    "ReplayCheckMatchResponse",
+    "ReplayCheckRequest",
     "ReportObservedRequest",
     "SanctionedCloseCounts",
     "SetControlRequest",

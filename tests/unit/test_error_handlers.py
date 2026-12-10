@@ -31,6 +31,7 @@ from fastapi.testclient import TestClient
 from spirrow_conclair.api.error_handlers import _jsonable, register_error_handlers
 from spirrow_conclair.exceptions import ChatroomStateError, ChatroomThreadResolvedError
 from spirrow_conclair.models import Thread
+from spirrow_conclair.schemas import PostMessageRequest
 from spirrow_conclair.services.integrity import assert_thread_writable
 
 
@@ -70,6 +71,36 @@ def test_a_realistic_pydantic_error_list_survives() -> None:
     assert out[0]["ctx"]["error"] == "target_msg_id must be omitted"
     # The caller's own input is preserved, not flattened to a string.
     assert out[0]["input"]["digest"] == "要約"
+
+
+def test_unpaired_surrogate_becomes_escape_text() -> None:
+    out = _jsonable({"input": "hi \udfff", "\ud800": ["\ud800x"], "ok": "要約"})
+    assert out == {"input": "hi \\udfff", "\\ud800": ["\\ud800x"], "ok": "要約"}
+
+
+def test_unpaired_surrogate_input_still_renders_422() -> None:
+    """A post body whose ``content`` carries an escaped lone surrogate.
+
+    ``PostMessageRequest`` refuses it and pydantic echoes it back as
+    ``input``; the envelope must still render as a 422 rather than a 500.
+    """
+    app = FastAPI()
+    register_error_handlers(app)
+
+    @app.post("/p")
+    def _p(body: PostMessageRequest) -> None:  # pragma: no cover - never reached
+        return None
+
+    client = TestClient(app, raise_server_exceptions=False)
+    res = client.post(
+        "/p",
+        content=b'{"type":"report","author":"a","content":"hi \\udfff"}',
+        headers={"content-type": "application/json"},
+    )
+    assert res.status_code == 422
+    assert res.json()["error_type"] == "ValidationError"
+    [err] = [e for e in res.json()["details"]["errors"] if e["loc"] == ["body", "content"]]
+    assert err["input"] == "hi \\udfff"
 
 
 def test_a_field_constraint_error_is_untouched() -> None:

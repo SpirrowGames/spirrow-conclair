@@ -6,18 +6,33 @@ from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Path, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from spirrow_conclair.db import SessionDep
-from spirrow_conclair.models import ChatroomEvent, Message, Thread
+from spirrow_conclair.exceptions import (
+    ChatroomDBError,
+    ChatroomIdempotencyKeyReusedError,
+)
+from spirrow_conclair.models import (
+    ChatroomEvent,
+    Message,
+    MessageIdempotencyKey,
+    Thread,
+)
 from spirrow_conclair.schemas import (
     CloseSanction,
     PostMessageRequest,
     PostMessageResponse,
+    ReplayCheckAbsentResponse,
+    ReplayCheckMatch,
+    ReplayCheckMatchResponse,
+    ReplayCheckRequest,
 )
 from spirrow_conclair.schemas import (
     Message as MessageSchema,
 )
+from spirrow_conclair.services import idempotency as idempotency_svc
 from spirrow_conclair.services import integrity as integrity_svc
 from spirrow_conclair.services.close_sanction import (
     CLOSE_SANCTION_KEY,
@@ -121,6 +136,7 @@ async def post_message_in_session(
     owner_override: bool = False,
     owner_override_reason: str | None = None,
     close_sanction: CloseSanction | None = None,
+    idempotency: idempotency_svc.IdempotencyClaim | None = None,
     authenticated_principal: str | None = None,
     relay_origin: dict[str, Any] | None = None,
 ) -> tuple[Message, str | None]:
@@ -144,6 +160,18 @@ async def post_message_in_session(
     recorder in the callers instead would make one forgotten call site
     indistinguishable from a direct INSERT -- see ``services.close_sanction``.
 
+    ``idempotency`` (optional): a keyed post. Looked up right after the row
+    lock and *before* ``assert_thread_writable``: the retry that matters most
+    is a close whose response was lost, and by then the thread is resolved.
+    A stored row whose ``request_hash`` and ``body_hash`` both match answers
+    the call with the stored msg (``idempotency.replayed = True``, transition
+    ``None``) and writes nothing; any other stored row is a 409. With no row,
+    the explicit request (if any) is cross-checked against the post, the post
+    goes through every check as usual, and the key row is written in this
+    transaction. See ``services.idempotency``. Pinned by
+    ``tests/integration/test_api_idempotency.py::test_close_retry_on_resolved_thread_is_replayed_and_writes_nothing``
+    and ``::test_concurrent_same_key_one_writes_one_replays``.
+
     ``authenticated_principal`` / ``relay_origin`` are keyword-only and
     default to None. Only the UDS principal app (``principal_app``) passes a
     non-None value; the TCP routes never do, and their request models refuse
@@ -159,6 +187,43 @@ async def post_message_in_session(
     # The one place a per-thread row lock is taken -- see ``lock_thread``
     # for why it is a reload and why it lives at this single call path.
     await lock_thread(session, thread)
+
+    # Keyed retries are answered here, under the row lock (so two posts with
+    # one key queue, and the second sees the first's committed row) and in
+    # front of `assert_thread_writable` (so a retried close of a now-resolved
+    # thread is replayed rather than refused). A replay re-proves no state;
+    # the first post's acceptance stands for it.
+    if idempotency is not None:
+        stored_key = await idempotency_svc.find_key(
+            session, project=project, thread_id=thread.thread_id, key=idempotency.key
+        )
+        if stored_key is not None:
+            if (
+                stored_key.request_hash == idempotency.request_hash
+                and stored_key.body_hash == idempotency.body_hash
+            ):
+                stored_msg = await session.get(Message, (project, stored_key.msg_id))
+                if stored_msg is None:  # the msg FK is meant to rule this out
+                    raise ChatroomDBError(
+                        f"idempotency key {idempotency.key!r} names missing {stored_key.msg_id}"
+                    )
+                idempotency.replayed = True
+                return stored_msg, None
+            raise ChatroomIdempotencyKeyReusedError(
+                f"idempotency_key {idempotency.key!r} already names a different "
+                f"post in thread {thread.thread_id}",
+                details={"idempotency_key": idempotency.key},
+            )
+        if idempotency.explicit_request is not None:
+            idempotency_svc.check_request_matches_body(
+                idempotency.explicit_request,
+                author=author,
+                msg_type=msg_type,
+                closes_thread=closes_thread,
+                next_participant=next_participant,
+                content=content,
+                disposition=disposition,
+            )
 
     # Refuse writes into a resolved thread. Runs immediately after the
     # refresh -- and only after -- so `thread.status` reflects the newest
@@ -256,6 +321,22 @@ async def post_message_in_session(
     # in the same transaction.
     await session.flush()
 
+    # Same transaction as the msg: a key row never outlives a rolled-back
+    # post, and the PK on (project, thread_id, key) is the last line behind
+    # the lookup above.
+    if idempotency is not None:
+        session.add(
+            MessageIdempotencyKey(
+                project=project,
+                thread_id=thread.thread_id,
+                idempotency_key=idempotency.key,
+                msg_id=msg_id,
+                request_hash=idempotency.request_hash,
+                body_hash=idempotency.body_hash,
+                created_at=datetime.now(UTC),
+            )
+        )
+
     # status transition (raises ChatroomStateError on closed-thread decide)
     new_status, extra_fields = compute_transition(thread, msg_orm)
 
@@ -338,6 +419,7 @@ async def post_message_impl(
     authenticated_principal: str | None = None,
 ) -> PostMessageResponse:
     """``post_message`` with the principal the UDS app authenticated."""
+    claim = idempotency_svc.build_claim(body)
     async with session.begin():
         thread = await integrity_svc.fetch_thread_or_raise(
             session, project=project, thread_id=thread_id
@@ -370,10 +452,96 @@ async def post_message_impl(
             owner_override=body.owner_override,
             owner_override_reason=body.owner_override_reason,
             close_sanction=body.close_sanction,
+            idempotency=claim,
             authenticated_principal=authenticated_principal,
         )
 
     return PostMessageResponse(
         msg=MessageSchema.model_validate(msg_orm),
         thread_status_changed_to=transition_to,
+        replayed=claim is not None and claim.replayed,
     )
+
+
+@router.post(
+    "/replay-check",
+    response_model=ReplayCheckMatchResponse | ReplayCheckAbsentResponse,
+    summary="Read-only: has a post with this idempotency key and request been written?",
+)
+async def replay_check(
+    project: ProjectPath,
+    thread_id: ThreadIdPath,
+    body: ReplayCheckRequest,
+    session: SessionDep,
+) -> ReplayCheckMatchResponse | ReplayCheckAbsentResponse:
+    """Contract 3: compare ``request_hash`` only; write nothing.
+
+    ``{"match": {...}}`` with the five values a replay's authority check
+    needs, ``{"absent": true}``, or 409 ``IdempotencyKeyReused`` when the key
+    names a post made from a different request. The body is hashed as sent;
+    a direct caller passes its body minus ``idempotency_key`` /
+    ``idempotency_request`` / ``timestamp``. Writing nothing is pinned by
+    ``tests/integration/test_api_idempotency.py::test_replay_check_writes_nothing``.
+    A request that cannot be hashed (an unpaired surrogate) is a 422 whether
+    or not the key is stored:
+    ``tests/integration/test_api_idempotency.py::test_replay_check_unpaired_surrogate_is_422``.
+    """
+    idempotency_svc.assert_utf8_encodable(body.idempotency_request)
+    async with session.begin():
+        thread = await integrity_svc.fetch_thread_or_raise(
+            session, project=project, thread_id=thread_id
+        )
+        stored_key = await idempotency_svc.find_key(
+            session,
+            project=project,
+            thread_id=thread.thread_id,
+            key=body.idempotency_key,
+        )
+        if stored_key is None:
+            return ReplayCheckAbsentResponse()
+        if stored_key.request_hash != idempotency_svc.canonical_hash(body.idempotency_request):
+            raise ChatroomIdempotencyKeyReusedError(
+                f"idempotency_key {body.idempotency_key!r} already names a post "
+                f"made from a different request in thread {thread.thread_id}",
+                details={"idempotency_key": body.idempotency_key},
+            )
+        stored_msg = await session.get(Message, (project, stored_key.msg_id))
+        post_event = (
+            await session.execute(
+                select(ChatroomEvent)
+                .where(
+                    ChatroomEvent.project == project,
+                    ChatroomEvent.msg_id == stored_key.msg_id,
+                    ChatroomEvent.action == "post_message",
+                )
+                .order_by(ChatroomEvent.id)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        # Both are written in the key row's own transaction, so a miss here
+        # is a damaged store; failing loudly beats reporting `false`/`null`
+        # values nobody recorded.
+        if stored_msg is None or post_event is None:
+            raise ChatroomDBError(
+                f"idempotency key {body.idempotency_key!r}: msg or post_message "
+                f"event for {stored_key.msg_id} is missing"
+            )
+        details = post_event.details or {}
+        sanction = details.get(CLOSE_SANCTION_KEY)
+        sanction_kind: str | None = None
+        if sanction is not None:
+            kind = sanction.get("kind") if isinstance(sanction, dict) else None
+            if not isinstance(kind, str):
+                raise ChatroomDBError(
+                    f"close sanction recorded for {stored_key.msg_id} has no kind"
+                )
+            sanction_kind = kind
+        return ReplayCheckMatchResponse(
+            match=ReplayCheckMatch(
+                msg_id=stored_msg.msg_id,
+                author=stored_msg.author,
+                closes_thread=stored_msg.closes_thread,
+                owner_override=details.get("owner_override") is True,
+                close_sanction_kind=sanction_kind,
+            )
+        )

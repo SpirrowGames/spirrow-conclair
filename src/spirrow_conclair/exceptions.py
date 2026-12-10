@@ -20,6 +20,9 @@ These map onto HTTP status codes in the FastAPI exception handlers
 | ChatroomRelayStateError      | 409      | relay refused by origin/target state |
 | ChatroomRelayHeaderError     | 500      | server-built relay header not one line |
 | ChatroomSummonStateError     | 409       | summon_conflict / _mismatch / _thread_not_open |
+| ChatroomIdempotencyKeyReusedError | 409  | idempotency key reused for a different post |
+| ChatroomIdempotencyRequestMismatchError | 422 | idempotency_request disagrees with the body |
+| ChatroomIdempotencyUnencodableError | 422 | keyed post / replay-check value not UTF-8 encodable |
 | ChatroomDBError              | 500       | unexpected DB-level failure        |
 
 Not every class above has its own handler: the set registered in
@@ -230,6 +233,48 @@ class ChatroomSummonStateError(ChatroomStateError):
     ) -> None:
         super().__init__(message, details={"code": code, **(details or {})})
         self.error_type = code
+
+
+class ChatroomIdempotencyKeyReusedError(ChatroomIntegrityError):
+    """An ``idempotency_key`` already names a different post in this thread (409).
+
+    Envelope ``error_type = "IdempotencyKeyReused"`` -- the wire name the
+    Magickit side (T-unit4-turn-request-idempotency, PR-C) classifies on, so
+    it is pinned as a string in ``tests/unit/test_error_handlers.py``. Raised
+    by the post route when the stored ``request_hash`` or ``body_hash``
+    differs from the retry's, and by the replay-check when the stored
+    ``request_hash`` differs. ``details`` carries only the key, never the
+    stored hashes or msg.
+    """
+
+    error_type = "IdempotencyKeyReused"
+
+
+class ChatroomIdempotencyRequestMismatchError(ChatroomUnprocessableError):
+    """``idempotency_request`` does not describe the post it came with (422).
+
+    Envelope ``error_type = "IdempotencyRequestMismatch"``. Raised only on the
+    first write of a key (``services.idempotency.check_request_matches_body``):
+    a fixed field differs, the content is not a prefix extension, the
+    disposition differs outside the owner-fallback rewrite, or the request
+    carries a field the contract keeps out of it.
+    """
+
+    error_type = "IdempotencyRequestMismatch"
+
+
+class ChatroomIdempotencyUnencodableError(ChatroomUnprocessableError):
+    """A value to be hashed for an idempotency key is not UTF-8 encodable (422).
+
+    Envelope ``error_type = "IdempotencyUnencodable"``. JSON lets a string
+    carry an escaped unpaired surrogate (``"\\ud800"``); Python decodes it,
+    but it has no UTF-8 encoding, so it cannot be hashed. Raised by
+    ``services.idempotency.canonical_hash`` before hashing, on both the keyed
+    post route and the replay-check. ``details`` names only the JSON path of
+    the offending key or value, never the value.
+    """
+
+    error_type = "IdempotencyUnencodable"
 
 
 class ChatroomDBError(ChatroomError):
