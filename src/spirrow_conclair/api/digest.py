@@ -47,6 +47,7 @@ from spirrow_conclair.schemas.digest import (
 )
 from spirrow_conclair.services import integrity as integrity_svc
 from spirrow_conclair.services.digest import fetch_digest_response
+from spirrow_conclair.services.identity import ViaHttp, note_identity
 
 router = APIRouter(
     prefix="/v1/projects/{project}/threads/{thread_id}/digest", tags=["digest"]
@@ -69,7 +70,10 @@ async def put_digest(
     thread_id: ThreadIdPath,
     body: PutThreadDigestRequest,
     session: SessionDep,
+    via_http: ViaHttp = False,
 ) -> ThreadDigestResponse:
+    if via_http:
+        await note_identity(session, route="digest_put", identity=body.producer)
     async with session.begin():
         await integrity_svc.fetch_thread_or_raise(
             session, project=project, thread_id=thread_id
@@ -193,7 +197,14 @@ async def get_digest(
     # Unpinned by default: see `services.digest.fetch_digest_response`.
     # Pin a style only to choose among several stored for one thread.
     style: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+    # Self-declared reader (T-identity-required-and-auto-read-cursor, msg-061
+    # D-2). Optional during the warn period: a missing or unregistered value
+    # is counted in identity_warnings, never refused.
+    identity_name: Annotated[str | None, Query(max_length=200)] = None,
+    via_http: ViaHttp = False,
 ) -> ThreadDigestResponse:
+    if via_http:
+        await note_identity(session, route="digest_get", identity=identity_name)
     await integrity_svc.fetch_thread_or_raise(
         session, project=project, thread_id=thread_id
     )

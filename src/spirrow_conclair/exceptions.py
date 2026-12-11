@@ -23,7 +23,10 @@ These map onto HTTP status codes in the FastAPI exception handlers
 | ChatroomIdempotencyKeyReusedError | 409  | idempotency key reused for a different post |
 | ChatroomIdempotencyRequestMismatchError | 422 | idempotency_request disagrees with the body |
 | ChatroomIdempotencyUnencodableError | 422 | keyed post / replay-check value not UTF-8 encodable |
+| ChatroomRegistryGenerationConflictError | 409 | same registry generation, different names |
+| ChatroomIdentityNameInvalidError | 422  | registry name outside IDENTIFIER_RE |
 | ChatroomDBError              | 500       | unexpected DB-level failure        |
+| ChatroomRegistryMetaMissingError | 500   | registry meta singleton row absent |
 
 Not every class above has its own handler: the set registered in
 ``register_error_handlers`` (``api/error_handlers.py``) is authoritative.
@@ -277,6 +280,30 @@ class ChatroomIdempotencyUnencodableError(ChatroomUnprocessableError):
     error_type = "IdempotencyUnencodable"
 
 
+class ChatroomRegistryGenerationConflictError(ChatroomStateError):
+    """``PUT /v1/identities`` sent the stored generation with other names (409).
+
+    Envelope ``error_type = "RegistryGenerationConflict"`` -- the wire name
+    named in T-identity-required-and-auto-read-cursor v3 §1 (msg-066). A
+    generation names one list; the sender (Magickit) must bump it for every
+    change, so the same generation with a different list is a contract
+    violation, not a newer list. ``details`` carries both generations, never
+    the names.
+    """
+
+    error_type = "RegistryGenerationConflict"
+
+
+class ChatroomIdentityNameInvalidError(ChatroomUnprocessableError):
+    """A registry name does not match ``api.relay.IDENTIFIER_RE`` (422).
+
+    Envelope ``error_type = "IdentityNameInvalid"``. ``details.indexes``
+    names the positions of the refused entries, not their values.
+    """
+
+    error_type = "IdentityNameInvalid"
+
+
 class ChatroomDBError(ChatroomError):
     """Unexpected DB-level error (wraps underlying SQLAlchemy / asyncpg failures)."""
 
@@ -287,3 +314,14 @@ class ChatroomRelayHeaderError(_CodedErrorMixin, ChatroomDBError):
     Unreachable while the identifier checks hold; it is the last guard
     before a multi-line header could be stored (msg-027 §4.8).
     """
+
+
+class ChatroomRegistryMetaMissingError(ChatroomDBError):
+    """The registry meta singleton row (``id = 1``) is absent (500).
+
+    Migration 0015 inserts it and nothing deletes it, so its absence is an
+    integrity fault. The route reports it rather than recreating the row
+    (v3 §1, msg-066).
+    """
+
+    error_type = "RegistryMetaMissing"

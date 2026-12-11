@@ -53,6 +53,7 @@ from spirrow_conclair.schemas.uds import (
     UdsOpenThreadRequest,
     UdsPostMessageRequest,
 )
+from spirrow_conclair.services.identity import note_identity
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +92,7 @@ async def uds_open_thread(
     request: Request, project: ProjectPath, body: UdsOpenThreadRequest, session: SessionDep
 ) -> OpenThreadResponse:
     _refuse_relay_principal(request, body.authenticated_principal)
+    await note_identity(session, route="uds:open_thread", identity=body.owner)
     return await threads_api.open_thread_impl(
         project, body, session, authenticated_principal=body.authenticated_principal
     )
@@ -109,6 +111,7 @@ async def uds_post_message(
     session: SessionDep,
 ) -> PostMessageResponse:
     _refuse_relay_principal(request, body.authenticated_principal)
+    await note_identity(session, route="uds:post_message", identity=body.author)
     return await messages_api.post_message_impl(
         project, thread_id, body, session, authenticated_principal=body.authenticated_principal
     )
@@ -127,6 +130,7 @@ async def uds_close_thread(
     session: SessionDep,
 ) -> CloseThreadResponse:
     _refuse_relay_principal(request, body.authenticated_principal)
+    await note_identity(session, route="uds:close_thread", identity=body.author)
     return await threads_api.close_thread_impl(
         project, thread_id, body, session, authenticated_principal=body.authenticated_principal
     )

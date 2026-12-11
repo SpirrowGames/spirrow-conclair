@@ -14,6 +14,7 @@ from spirrow_conclair.schemas import (
     ChatroomEvent as ChatroomEventSchema,
 )
 from spirrow_conclair.schemas import EventListResponse
+from spirrow_conclair.services.identity import ViaHttp, note_identity
 
 router = APIRouter(prefix="/v1/projects/{project}/events", tags=["events"])
 
@@ -37,7 +38,14 @@ async def list_events(
     until: Annotated[datetime | None, Query(description="Exclusive upper bound")] = None,
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
+    # Self-declared reader (T-identity-required-and-auto-read-cursor, msg-061
+    # D-2). Optional during the warn period: a missing or unregistered value
+    # is counted in identity_warnings, never refused.
+    identity_name: Annotated[str | None, Query(max_length=200)] = None,
+    via_http: ViaHttp = False,
 ) -> EventListResponse:
+    if via_http:
+        await note_identity(session, route="events", identity=identity_name)
     base = select(ChatroomEvent).where(ChatroomEvent.project == project)
     if thread_id:
         base = base.where(ChatroomEvent.thread_id == thread_id)

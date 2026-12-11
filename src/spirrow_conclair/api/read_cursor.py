@@ -24,6 +24,7 @@ from spirrow_conclair.schemas import (
     UnreadListResponse,
     UnreadThreadItem,
 )
+from spirrow_conclair.services.identity import ViaHttp, note_identity
 from spirrow_conclair.services.msg_id_allocator import format_msg_id
 from spirrow_conclair.services.read_cursor import should_advance_cursor
 from spirrow_conclair.services.thread_rollup import msg_num_expr
@@ -51,7 +52,10 @@ async def mark_read(
     thread_id: ThreadIdPath,
     body: MarkReadRequest,
     session: SessionDep,
+    via_http: ViaHttp = False,
 ) -> MarkReadResponse:
+    if via_http:
+        await note_identity(session, route="mark_read", identity=body.identity_name)
     now = datetime.now(timezone.utc)
 
     async with session.begin():
@@ -110,7 +114,11 @@ async def mark_read(
                     },
                 )
 
-        # 3. Current cursor (may be absent for never-read threads).
+        # 3. Current cursor (may be absent for never-read threads). Not
+        # locked: step 5's conditional UPSERT is what keeps the cursor
+        # forward-only. The value read here is the audit event's `from`;
+        # under a concurrent advance of the same cursor it can be older than
+        # the row step 5 actually replaced.
         existing = await session.scalar(
             select(ActorReadCursor).where(
                 ActorReadCursor.project == project,
@@ -134,32 +142,61 @@ async def mark_read(
                 advanced=False,
             )
 
-        # 5. UPSERT the cursor. Single round-trip via Postgres ON
-        # CONFLICT. Keeps the previous value in scope for the audit
-        # event's `from`.
+        # 5. Conditional UPSERT: the database, not the read above, is what
+        # keeps the cursor forward-only (T-identity-required-and-auto-read-
+        # cursor v2 §3, msg-064). Two requests for the same cursor can both
+        # pass step 4; whichever writes second is compared, in the WHERE,
+        # against the row the first committed (for a first read, the loser of
+        # the insert lands in ON CONFLICT). An older value then updates
+        # nothing and RETURNING yields no row. Pinned by tests/integration/test_api_read_cursor.py::
+        # test_concurrent_first_reads_keep_the_newer_cursor.
         prev_cursor = current
-        stmt = (
-            pg_insert(ActorReadCursor)
-            .values(
+        ins = pg_insert(ActorReadCursor).values(
+            project=project,
+            identity_name=body.identity_name,
+            thread_id=thread_id,
+            last_read_msg_id=target_msg_id,
+            updated_at=now,
+        )
+        stmt = ins.on_conflict_do_update(
+            index_elements=[
+                ActorReadCursor.project,
+                ActorReadCursor.identity_name,
+                ActorReadCursor.thread_id,
+            ],
+            set_={
+                "last_read_msg_id": ins.excluded.last_read_msg_id,
+                "updated_at": ins.excluded.updated_at,
+            },
+            where=(
+                cast(func.substring(ActorReadCursor.last_read_msg_id, 5), BigInteger)
+                < cast(func.substring(ins.excluded.last_read_msg_id, 5), BigInteger)
+            ),
+        ).returning(ActorReadCursor.last_read_msg_id)
+        advanced_to = (await session.execute(stmt)).scalar_one_or_none()
+        if advanced_to is None:
+            # Lost the first-insert race to a newer (or equal) position: the
+            # row is unchanged, so report it as the no-op it is.
+            winner = await session.scalar(
+                select(ActorReadCursor).where(
+                    ActorReadCursor.project == project,
+                    ActorReadCursor.identity_name == body.identity_name,
+                    ActorReadCursor.thread_id == thread_id,
+                ).execution_options(populate_existing=True)
+            )
+            if winner is None:  # ON CONFLICT fired, so the row exists
+                raise ChatroomIntegrityError(
+                    "read cursor vanished during mark_read",
+                    details={"project": project, "thread_id": thread_id},
+                )
+            return MarkReadResponse(
                 project=project,
                 identity_name=body.identity_name,
                 thread_id=thread_id,
-                last_read_msg_id=target_msg_id,
-                updated_at=now,
+                last_read_msg_id=winner.last_read_msg_id,
+                updated_at=winner.updated_at,
+                advanced=False,
             )
-            .on_conflict_do_update(
-                index_elements=[
-                    ActorReadCursor.project,
-                    ActorReadCursor.identity_name,
-                    ActorReadCursor.thread_id,
-                ],
-                set_={
-                    "last_read_msg_id": target_msg_id,
-                    "updated_at": now,
-                },
-            )
-        )
-        await session.execute(stmt)
 
         # 6. Audit event (user picked "emit on advance"). Mirrors the
         # `status_transition` event shape so consumers can branch on
@@ -203,7 +240,10 @@ async def list_unread(
     include_resolved: Annotated[bool, Query()] = False,
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
+    via_http: ViaHttp = False,
 ) -> UnreadListResponse:
+    if via_http:
+        await note_identity(session, route="unread", identity=identity_name)
     # The cursor subquery is restricted to the requesting identity so
     # the LEFT JOIN below produces NULL when this identity has never
     # marked the thread read.

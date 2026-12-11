@@ -36,6 +36,7 @@ from spirrow_conclair.schemas import (
 )
 from spirrow_conclair.services import integrity as integrity_svc
 from spirrow_conclair.services.digest import fetch_digest_response
+from spirrow_conclair.services.identity import ViaHttp, note_identity
 from spirrow_conclair.services.msg_id_allocator import allocate_next_msg_id, parse_msg_id
 from spirrow_conclair.services.permissions import assert_owner_can_close
 from spirrow_conclair.services.thread_rollup import (
@@ -86,7 +87,10 @@ async def open_thread(
     project: ProjectPath,
     body: OpenThreadRequest,
     session: SessionDep,
+    via_http: ViaHttp = False,
 ) -> OpenThreadResponse:
+    if via_http:
+        await note_identity(session, route="open_thread", identity=body.owner)
     return await open_thread_impl(project, body, session)
 
 
@@ -261,6 +265,11 @@ async def list_threads(
     owner: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
+    # Self-declared reader (T-identity-required-and-auto-read-cursor, msg-061
+    # D-2). Optional during the warn period: a missing or unregistered value
+    # is counted in identity_warnings, never refused.
+    identity_name: Annotated[str | None, Query(max_length=200)] = None,
+    via_http: ViaHttp = False,
 ) -> ThreadListResponse:
     """List threads, newest activity first.
 
@@ -275,6 +284,8 @@ async def list_threads(
     not `last_activity_at`; see the ordering comment below. Ties break
     on `created_at DESC`, then `thread_id`.
     """
+    if via_http:
+        await note_identity(session, route="list_threads", identity=identity_name)
     conditions: list[ColumnElement[bool]] = [Thread.project == project]
     if status_filter:
         conditions.append(Thread.status.in_(status_filter))
@@ -334,7 +345,14 @@ async def get_thread(
     # "give me the summary" work without the caller knowing what styles a
     # producer happens to write; see `services.digest.fetch_digest_response`.
     digest_style: Annotated[str | None, Query(min_length=1, max_length=64)] = None,
+    # Self-declared reader (T-identity-required-and-auto-read-cursor, msg-061
+    # D-2). Optional during the warn period: a missing or unregistered value
+    # is counted in identity_warnings, never refused.
+    identity_name: Annotated[str | None, Query(max_length=200)] = None,
+    via_http: ViaHttp = False,
 ) -> ThreadView:
+    if via_http:
+        await note_identity(session, route="get_thread", identity=identity_name)
     thread = await session.scalar(
         select(Thread).where(
             Thread.project == project, Thread.thread_id == thread_id
@@ -422,7 +440,10 @@ async def close_thread(
     thread_id: ThreadIdPath,
     body: CloseThreadRequest,
     session: SessionDep,
+    via_http: ViaHttp = False,
 ) -> CloseThreadResponse:
+    if via_http:
+        await note_identity(session, route="close_thread", identity=body.author)
     return await close_thread_impl(project, thread_id, body, session)
 
 

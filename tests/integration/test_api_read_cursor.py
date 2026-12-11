@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from httpx import AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -529,3 +531,90 @@ async def test_mark_read_event_records_previous_cursor(client: AsyncClient) -> N
     first, second = sorted(body["items"], key=lambda e: e["timestamp"])
     assert first["details"] == {"from": None, "to": "msg-001"}
     assert second["details"] == {"from": "msg-001", "to": "msg-002"}
+
+
+# --- forward-only under concurrency (T-identity-required-and-auto-read-cursor v2 §3)
+
+
+async def test_concurrent_first_reads_keep_the_newer_cursor(
+    client: AsyncClient, session_factory: async_sessionmaker
+) -> None:
+    """A first read that loses the insert race to a newer cursor changes nothing.
+
+    A second connection inserts msg-003 for the identity and holds it
+    uncommitted. ``mark_read(msg-002)`` then finds no row, decides to
+    advance, and blocks in its INSERT on the uncommitted key. Once the holder
+    commits, the INSERT lands in ON CONFLICT, whose WHERE (stored < new)
+    is false: the cursor stays at msg-003 and no ``mark_read`` event is
+    written for msg-002. Before the conditional upsert, the update was
+    unconditional and msg-002 overwrote msg-003.
+    """
+
+    await _open(client, "p", "T-1")
+    await _post(client, "p", "T-1", type="report", author="bob", content="r1")
+    await _post(client, "p", "T-1", type="report", author="bob", content="r2")
+
+    async with session_factory() as holder:
+        holder_pid = await holder.scalar(text("SELECT pg_backend_pid()"))
+        await holder.execute(
+            text(
+                "INSERT INTO actor_read_cursors "
+                "(project, identity_name, thread_id, last_read_msg_id, updated_at) "
+                "VALUES ('p', 'Bohr', 'T-1', 'msg-003', now())"
+            )
+        )
+        task = asyncio.create_task(
+            _mark_read(client, "p", "T-1", identity_name="Bohr", up_to_msg_id="msg-002")
+        )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10.0
+        async with session_factory() as probe:
+            while True:
+                if task.done():
+                    raise AssertionError(f"mark_read never blocked: {task.result()}")
+                blocked = await probe.scalar(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE :h = ANY(pg_blocking_pids(pid))"
+                    ),
+                    {"h": holder_pid},
+                )
+                await probe.rollback()
+                if blocked:
+                    break
+                assert loop.time() < deadline, "mark_read was not blocked by the holder"
+                await asyncio.sleep(0.01)
+        await holder.commit()
+
+    code, body = await task
+    assert code == 200, body
+    assert body["advanced"] is False
+    assert body["last_read_msg_id"] == "msg-003"
+
+    async with session_factory() as s:
+        cursor = await s.scalar(
+            text(
+                "SELECT last_read_msg_id FROM actor_read_cursors "
+                "WHERE project='p' AND identity_name='Bohr' AND thread_id='T-1'"
+            )
+        )
+        events = await s.scalar(
+            text(
+                "SELECT count(*) FROM chatroom_events "
+                "WHERE project='p' AND action='mark_read' AND actor='Bohr'"
+            )
+        )
+    assert cursor == "msg-003"
+    assert events == 0
+
+
+async def test_mark_read_rewind_after_advance_is_noop(client: AsyncClient) -> None:
+    """Sequential older request after a newer one: no change, no event."""
+    await _open(client, "p", "T-1")
+    await _post(client, "p", "T-1", type="report", author="bob", content="r1")
+    code, body = await _mark_read(client, "p", "T-1", identity_name="Bohr", up_to_msg_id="msg-002")
+    assert body["advanced"] is True
+    code, body = await _mark_read(client, "p", "T-1", identity_name="Bohr", up_to_msg_id="msg-001")
+    assert code == 200
+    assert body["advanced"] is False
+    assert body["last_read_msg_id"] == "msg-002"
