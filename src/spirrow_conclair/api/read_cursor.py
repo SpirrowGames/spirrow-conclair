@@ -31,6 +31,7 @@ from spirrow_conclair.services.identity import ViaHttp, is_registered, note_iden
 from spirrow_conclair.services.msg_id_allocator import format_msg_id
 from spirrow_conclair.services.read_cursor import (
     cursor_upsert,
+    mark_read_details,
     read_all,
     should_advance_cursor,
 )
@@ -123,9 +124,10 @@ async def mark_read(
 
         # 3. Current cursor (may be absent for never-read threads). Not
         # locked: step 5's conditional UPSERT is what keeps the cursor
-        # forward-only. The value read here is the audit event's `from`;
-        # under a concurrent advance of the same cursor it can be older than
-        # the row step 5 actually replaced.
+        # forward-only. The value read here is the audit event's
+        # `observed_from`; under a concurrent advance of the same cursor it
+        # can be older than the row step 5 actually replaced, which is why it
+        # is not called the predecessor (services.read_cursor.mark_read_details).
         existing = await session.scalar(
             select(ActorReadCursor).where(
                 ActorReadCursor.project == project,
@@ -203,7 +205,7 @@ async def mark_read(
                 action="mark_read",
                 thread_id=thread_id,
                 msg_id=target_msg_id,
-                details={"from": prev_cursor, "to": target_msg_id, "via": "explicit"},
+                details=mark_read_details(prev_cursor, target_msg_id, "explicit"),
             )
         )
 

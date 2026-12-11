@@ -511,12 +511,12 @@ async def test_mark_read_emits_audit_event(client: AsyncClient) -> None:
     assert ev["action"] == "mark_read"
     assert ev["thread_id"] == "T-1"
     assert ev["msg_id"] == "msg-001"
-    assert ev["details"] == {"from": None, "to": "msg-001", "via": "explicit"}
+    assert ev["details"] == {"observed_from": None, "to": "msg-001", "via": "explicit"}
 
 
 async def test_mark_read_event_records_previous_cursor(client: AsyncClient) -> None:
-    """The audit event's ``from`` field records the prior cursor value
-    so a reader can reconstruct the sequence of advances."""
+    """The audit event's ``observed_from`` records the cursor the writer
+    read before its write (sequentially, that is the prior value)."""
     await _open(client, "p", "T-1")
     await _post(client, "p", "T-1", type="report", author="alice", content="r")
     await _mark_read(client, "p", "T-1", identity_name="Bohr", up_to_msg_id="msg-001")
@@ -529,8 +529,8 @@ async def test_mark_read_event_records_previous_cursor(client: AsyncClient) -> N
     assert body["total"] == 2
     # events come back in timestamp asc order
     first, second = sorted(body["items"], key=lambda e: e["timestamp"])
-    assert first["details"] == {"from": None, "to": "msg-001", "via": "explicit"}
-    assert second["details"] == {"from": "msg-001", "to": "msg-002", "via": "explicit"}
+    assert first["details"] == {"observed_from": None, "to": "msg-001", "via": "explicit"}
+    assert second["details"] == {"observed_from": "msg-001", "to": "msg-002", "via": "explicit"}
 
 
 # --- forward-only under concurrency (T-identity-required-and-auto-read-cursor v2 §3)

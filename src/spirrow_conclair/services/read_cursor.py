@@ -138,6 +138,24 @@ def cursor_upsert(values: Any) -> Insert:
     )
 
 
+def mark_read_details(
+    observed_from: str | None, to: str, via: ReadVia
+) -> dict[str, Any]:
+    """``details`` of every ``mark_read`` event; the one place its shape lives.
+
+    ``observed_from`` is the cursor this writer read *before* its write, not
+    the value the write replaced. The read takes no lock, so a concurrent
+    advance can commit between it and the upsert; the event then names an
+    older position than the row actually held (PR #45 gate round 1). It is
+    named for what it is rather than as the transition's predecessor
+    (``from``, the name before that review). The cursor's own value stays
+    exact: the conditional upsert decides it. Pinned by
+    ``tests/integration/test_api_auto_read.py::
+    test_observed_from_is_what_the_writer_read_not_the_replaced_row``.
+    """
+    return {"observed_from": observed_from, "to": to, "via": via}
+
+
 async def current_cursor(
     session: AsyncSession, *, project: str, identity: str, thread_id: str
 ) -> str | None:
@@ -164,9 +182,9 @@ async def advance_cursor(
 
     Must run inside the caller's transaction. The ``mark_read`` event is
     added only when the upsert returned a row, so a repeat or a lost race
-    writes no event (design v2 §3). ``prev`` is the event's ``from``; it was
-    read without a lock, so under a concurrent advance it can be older than
-    the row actually replaced.
+    writes no event (design v2 §3). ``prev`` is the event's
+    ``observed_from`` -- see ``mark_read_details`` for why it is not called
+    the predecessor.
     """
     now = datetime.now(UTC)
     stmt = cursor_upsert(
@@ -188,7 +206,7 @@ async def advance_cursor(
             action="mark_read",
             thread_id=thread_id,
             msg_id=target_msg_id,
-            details={"from": prev, "to": target_msg_id, "via": via},
+            details=mark_read_details(prev, target_msg_id, via),
         )
     )
     return True

@@ -113,7 +113,48 @@ async def test_full_read_advances_to_the_last_returned_msg(
     events = await _events(session_factory, "mark_read")
     assert len(events) == 1
     assert events[0]["actor"] == "Bohr"
-    assert events[0]["details"] == {"from": None, "to": "msg-003", "via": "get_thread"}
+    assert events[0]["details"] == {"observed_from": None, "to": "msg-003", "via": "get_thread"}
+
+
+async def test_observed_from_is_what_the_writer_read_not_the_replaced_row(
+    client: AsyncClient, session_factory: SF
+) -> None:
+    """PR #45 gate round 1: a writer that read msg-001, then lost the
+    position to a concurrent advance to msg-002, still moves the cursor to
+    msg-003 -- and its event says what it observed (msg-001), under a name
+    that does not claim msg-001 was the row it replaced. No ``from`` key."""
+    await _register(client, "Bohr")
+    await _open(client)
+    await _post(client)
+    await _post(client)
+    async with session_factory() as s:
+        await s.execute(
+            text(
+                "INSERT INTO actor_read_cursors "
+                "(project, identity_name, thread_id, last_read_msg_id, updated_at) "
+                "VALUES ('p', 'Bohr', 'T-1', 'msg-002', now())"
+            )
+        )
+        await s.commit()
+
+    async with session_factory() as s:
+        async with s.begin():
+            moved = await read_cursor_svc.advance_cursor(
+                s,
+                project="p",
+                identity="Bohr",
+                thread_id="T-1",
+                target_msg_id="msg-003",
+                prev="msg-001",  # what this writer read before msg-002 landed
+                via="get_thread",
+            )
+
+    assert moved is True
+    assert await _cursor(session_factory, "Bohr") == "msg-003"
+    events = await _events(session_factory, "mark_read")
+    assert [e["details"] for e in events] == [
+        {"observed_from": "msg-001", "to": "msg-003", "via": "get_thread"}
+    ]
 
 
 async def test_rereading_writes_no_second_event(
