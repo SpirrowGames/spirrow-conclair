@@ -115,6 +115,48 @@ async def test_bad_generation_is_422(client: AsyncClient) -> None:
     assert (await _registry(client))["generation"] is None
 
 
+async def test_generation_at_bigint_max_is_stored_and_one_more_is_422(
+    client: AsyncClient,
+) -> None:
+    code, body = await _put(client, 9223372036854775807, ["Bohr"])
+    assert code == 200, body
+    assert body["generation"] == 9223372036854775807
+    code, body = await _put(client, 9223372036854775808, ["Bohr", "Fermi"])
+    assert code == 422, body
+    reg = await _registry(client)
+    assert reg["generation"] == 9223372036854775807
+    assert reg["names"] == ["Bohr"]
+
+
+async def test_get_reads_meta_and_names_from_one_statement(
+    client: AsyncClient, monkeypatch
+) -> None:
+    """GET must not pair one generation with another generation's names.
+
+    Counts the statements GET sends: one statement is one READ COMMITTED
+    snapshot, so a PUT committing mid-request cannot split meta from names.
+    """
+    from sqlalchemy import event
+
+    from spirrow_conclair import db as app_db
+
+    await _put(client, 1, ["Bohr", "Fermi"])
+    captured: list[object] = []
+
+    def _capture(conn, clauseelement, multiparams, params, execution_options):  # type: ignore[no-untyped-def]
+        captured.append(clauseelement)
+
+    assert app_db._engine is not None
+    event.listen(app_db._engine.sync_engine, "before_execute", _capture)
+    try:
+        reg = await _registry(client)
+    finally:
+        event.remove(app_db._engine.sync_engine, "before_execute", _capture)
+    assert len(captured) == 1, captured
+    assert reg["generation"] == 1
+    assert reg["names"] == ["Bohr", "Fermi"]
+
+
 async def test_invalid_name_is_422_with_positions(client: AsyncClient) -> None:
     code, body = await _put(client, 1, ["Bohr", "has space", "ok", "line\nbreak", ""])
     assert code == 422, body

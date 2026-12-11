@@ -25,7 +25,7 @@ from spirrow_conclair.exceptions import (
     ChatroomStateError,
     ChatroomUnprocessableError,
 )
-from spirrow_conclair.schemas.identity import PutIdentitiesRequest
+from spirrow_conclair.schemas.identity import BIGINT_MAX, PutIdentitiesRequest
 from spirrow_conclair.services.identity import (
     ViaHttp,
     classify_identity,
@@ -92,6 +92,13 @@ def test_hash_is_case_sensitive() -> None:
 
 
 # --- request validation ---------------------------------------------------
+
+
+def test_generation_bound_is_bigint_max() -> None:
+    assert BIGINT_MAX == 9223372036854775807
+    PutIdentitiesRequest.model_validate({"generation": BIGINT_MAX, "names": ["Bohr"]})
+    with pytest.raises(ValidationError):
+        PutIdentitiesRequest.model_validate({"generation": BIGINT_MAX + 1, "names": ["Bohr"]})
 
 
 @pytest.mark.parametrize("generation", [0, -1, "1", 1.5, True, None])

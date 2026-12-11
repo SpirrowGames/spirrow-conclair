@@ -25,11 +25,12 @@ larger generation is what remains.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Query
 from sqlalchemy import delete, func, insert, select
+from sqlalchemy.dialects.postgresql import aggregate_order_by
 
 from spirrow_conclair.api.relay import IDENTIFIER_RE
 from spirrow_conclair.db import SessionDep
@@ -86,7 +87,7 @@ async def put_identities(
     check_names(body.names)
     names = sorted(set(body.names))
     sha = names_sha256(names)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     async with session.begin():
         # The one row lock of this file: ``chatroom_identity_registry_meta``,
@@ -149,21 +150,36 @@ async def put_identities(
     summary="The identity registry copy and its generation",
 )
 async def get_identities(session: SessionDep) -> IdentityRegistryView:
-    meta = await session.scalar(
-        select(IdentityRegistryMeta).where(IdentityRegistryMeta.id == REGISTRY_META_ID)
+    # One statement, so the meta row and the names come from one READ
+    # COMMITTED snapshot: two reads could pair generation N with the names a
+    # PUT committed in between as N+1. Pinned by
+    # tests/integration/test_api_identities.py::
+    # test_get_reads_meta_and_names_from_one_statement.
+    names_agg = (
+        select(
+            func.array_agg(aggregate_order_by(ChatroomIdentity.name, ChatroomIdentity.name))
+        )
+        .scalar_subquery()
     )
-    if meta is None:
+    row = (
+        await session.execute(
+            select(
+                IdentityRegistryMeta.generation,
+                IdentityRegistryMeta.names_sha256,
+                IdentityRegistryMeta.synced_at,
+                names_agg.label("names"),
+            ).where(IdentityRegistryMeta.id == REGISTRY_META_ID)
+        )
+    ).one_or_none()
+    if row is None:
         raise ChatroomRegistryMetaMissingError(
             "identity registry meta row (id = 1) is missing",
         )
-    names = (
-        await session.scalars(select(ChatroomIdentity.name).order_by(ChatroomIdentity.name))
-    ).all()
     return IdentityRegistryView(
-        generation=meta.generation,
-        names_sha256=meta.names_sha256,
-        synced_at=meta.synced_at,
-        names=list(names),
+        generation=row.generation,
+        names_sha256=row.names_sha256,
+        synced_at=row.synced_at,
+        names=list(row.names or []),
     )
 
 

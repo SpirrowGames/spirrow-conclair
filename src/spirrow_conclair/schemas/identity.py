@@ -11,6 +11,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 
+#: PostgreSQL BIGINT maximum, the type of ``chatroom_identity_registry_meta.generation``.
+BIGINT_MAX = 2**63 - 1
+
 
 class PutIdentitiesRequest(BaseModel):
     """The whole registry, replacing the copy (v4 §1).
@@ -20,13 +23,15 @@ class PutIdentitiesRequest(BaseModel):
     Obj-2-1). One generation names one list. ``names`` is read as a set:
     order and repeats do not matter (``services.identity.names_sha256``).
 
-    An empty ``names`` and ``generation < 1`` are refused (422) here, before
+    An empty ``names`` and ``generation`` outside ``1..BIGINT_MAX`` are refused (422) here, before
     any read; a name outside ``IDENTIFIER_RE`` is refused (422) by the route.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    generation: StrictInt = Field(ge=1)
+    #: Upper bound is the BIGINT column's maximum (migration 0015): a larger
+    #: value is a 422 here, not a failed write.
+    generation: StrictInt = Field(ge=1, le=BIGINT_MAX)
     names: list[StrictStr] = Field(min_length=1)
 
 
