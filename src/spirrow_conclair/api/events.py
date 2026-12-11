@@ -20,7 +20,7 @@ router = APIRouter(prefix="/v1/projects/{project}/events", tags=["events"])
 
 ProjectPath = Annotated[str, Path(min_length=1, max_length=200)]
 EventAction = Literal[
-    "open_thread", "post_message", "status_transition", "mark_read",
+    "open_thread", "post_message", "status_transition", "mark_read", "mark_read_bulk",
 ]
 
 

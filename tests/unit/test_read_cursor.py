@@ -12,7 +12,10 @@ from __future__ import annotations
 import pytest
 
 from spirrow_conclair.exceptions import ChatroomIntegrityError
-from spirrow_conclair.services.read_cursor import should_advance_cursor
+from spirrow_conclair.services.read_cursor import (
+    contiguous_read_target,
+    should_advance_cursor,
+)
 
 
 class TestShouldAdvanceCursor:
@@ -37,3 +40,38 @@ class TestShouldAdvanceCursor:
     def test_malformed_requested_raises(self):
         with pytest.raises(ChatroomIntegrityError):
             should_advance_cursor("msg-005", "garbage")
+
+
+class TestContiguousReadTarget:
+    """T-identity-required-and-auto-read-cursor v1 §3 / v2 §3 (msg-062 / msg-064)."""
+
+    def test_full_read_reaches_the_last_returned_msg(self):
+        assert contiguous_read_target(None, [1, 2, 3], [1, 2, 3]) == 3
+
+    def test_only_msgs_after_the_cursor_count(self):
+        assert contiguous_read_target(2, [1, 2, 3, 4], [1, 2, 3, 4]) == 4
+
+    def test_a_gap_after_the_cursor_stops_the_advance(self):
+        # summary on a resolved thread: only the decide (5) came back, and
+        # 3-4 were skipped, so nothing is read.
+        assert contiguous_read_target(2, [1, 2, 3, 4, 5], [5]) is None
+
+    def test_advance_stops_just_before_the_first_gap(self):
+        assert contiguous_read_target(None, [1, 2, 3, 4], [1, 2, 4]) == 2
+
+    def test_the_decide_right_after_the_cursor_is_read(self):
+        assert contiguous_read_target(4, [1, 2, 3, 4, 5], [5]) == 5
+
+    def test_a_msg_posted_after_the_read_is_not_read(self):
+        # 4 exists by the time the thread is re-read, but the response
+        # carried 1-3 only (Obj-1-4, msg-063).
+        assert contiguous_read_target(None, [1, 2, 3, 4], [1, 2, 3]) == 3
+
+    def test_nothing_after_the_cursor_means_no_target(self):
+        assert contiguous_read_target(3, [1, 2, 3], [1, 2, 3]) is None
+
+    def test_no_msgs_means_no_target(self):
+        assert contiguous_read_target(None, [], []) is None
+
+    def test_numeric_not_lexicographic_order(self):
+        assert contiguous_read_target(9, [9, 10, 100], [10, 100]) == 100

@@ -4,16 +4,17 @@ POST /v1/projects/{project}/threads/{thread_id}/read  — advance the
         per-identity cursor for this thread.
 GET  /v1/projects/{project}/unread                    — inbox for an
         identity: list threads with at least one unread msg.
+POST /v1/projects/{project}/read-all                  — every thread of
+        the project read up to its newest msg, in one statement (D-4).
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Path, Query, status
 from sqlalchemy import BigInteger, cast, func, nulls_last, or_, select, true
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from spirrow_conclair.db import SessionDep
 from spirrow_conclair.exceptions import ChatroomIntegrityError, ChatroomNotFoundError
@@ -21,12 +22,19 @@ from spirrow_conclair.models import ActorReadCursor, ChatroomEvent, Message, Thr
 from spirrow_conclair.schemas import (
     MarkReadRequest,
     MarkReadResponse,
+    ReadAllRequest,
+    ReadAllResponse,
     UnreadListResponse,
     UnreadThreadItem,
 )
-from spirrow_conclair.services.identity import ViaHttp, note_identity
+from spirrow_conclair.services.identity import ViaHttp, is_registered, note_identity
 from spirrow_conclair.services.msg_id_allocator import format_msg_id
-from spirrow_conclair.services.read_cursor import should_advance_cursor
+from spirrow_conclair.services.read_cursor import (
+    cursor_upsert,
+    mark_read_details,
+    read_all,
+    should_advance_cursor,
+)
 from spirrow_conclair.services.thread_rollup import msg_num_expr
 
 router = APIRouter(prefix="/v1/projects/{project}", tags=["read_cursor"])
@@ -116,9 +124,10 @@ async def mark_read(
 
         # 3. Current cursor (may be absent for never-read threads). Not
         # locked: step 5's conditional UPSERT is what keeps the cursor
-        # forward-only. The value read here is the audit event's `from`;
-        # under a concurrent advance of the same cursor it can be older than
-        # the row step 5 actually replaced.
+        # forward-only. The value read here is the audit event's
+        # `observed_from`; under a concurrent advance of the same cursor it
+        # can be older than the row step 5 actually replaced, which is why it
+        # is not called the predecessor (services.read_cursor.mark_read_details).
         existing = await session.scalar(
             select(ActorReadCursor).where(
                 ActorReadCursor.project == project,
@@ -151,27 +160,14 @@ async def mark_read(
         # nothing and RETURNING yields no row. Pinned by tests/integration/test_api_read_cursor.py::
         # test_concurrent_first_reads_keep_the_newer_cursor.
         prev_cursor = current
-        ins = pg_insert(ActorReadCursor).values(
-            project=project,
-            identity_name=body.identity_name,
-            thread_id=thread_id,
-            last_read_msg_id=target_msg_id,
-            updated_at=now,
-        )
-        stmt = ins.on_conflict_do_update(
-            index_elements=[
-                ActorReadCursor.project,
-                ActorReadCursor.identity_name,
-                ActorReadCursor.thread_id,
-            ],
-            set_={
-                "last_read_msg_id": ins.excluded.last_read_msg_id,
-                "updated_at": ins.excluded.updated_at,
-            },
-            where=(
-                cast(func.substring(ActorReadCursor.last_read_msg_id, 5), BigInteger)
-                < cast(func.substring(ins.excluded.last_read_msg_id, 5), BigInteger)
-            ),
+        stmt = cursor_upsert(
+            {
+                "project": project,
+                "identity_name": body.identity_name,
+                "thread_id": thread_id,
+                "last_read_msg_id": target_msg_id,
+                "updated_at": now,
+            }
         ).returning(ActorReadCursor.last_read_msg_id)
         advanced_to = (await session.execute(stmt)).scalar_one_or_none()
         if advanced_to is None:
@@ -209,7 +205,7 @@ async def mark_read(
                 action="mark_read",
                 thread_id=thread_id,
                 msg_id=target_msg_id,
-                details={"from": prev_cursor, "to": target_msg_id},
+                details=mark_read_details(prev_cursor, target_msg_id, "explicit"),
             )
         )
 
@@ -220,6 +216,62 @@ async def mark_read(
         last_read_msg_id=target_msg_id,
         updated_at=now,
         advanced=True,
+    )
+
+
+# --- POST /read-all ------------------------------------------------------
+
+
+@router.post(
+    "/read-all",
+    status_code=status.HTTP_200_OK,
+    response_model=ReadAllResponse,
+    summary="Advance this identity's cursor on every thread to its newest msg",
+)
+async def mark_all_read(
+    project: ProjectPath,
+    body: ReadAllRequest,
+    session: SessionDep,
+    via_http: ViaHttp = False,
+) -> ReadAllResponse:
+    """D-4 (msg-061): one statement, one ``mark_read_bulk`` event.
+
+    Resolved threads are included. The event carries ``advanced`` and
+    ``threads_seen`` and is written only when ``advanced > 0``, so a re-run
+    adds nothing to the audit log (design v2 §4, msg-064). An identity that
+    is not in the registry copy gets no rows: ``skipped="unknown"``.
+    """
+    if via_http:
+        await note_identity(session, route="read_all", identity=body.identity_name)
+    async with session.begin():
+        if not await is_registered(session, body.identity_name):
+            return ReadAllResponse(
+                project=project,
+                identity_name=body.identity_name,
+                threads_seen=0,
+                advanced=0,
+                skipped="unknown",
+            )
+        threads_seen, advanced = await read_all(
+            session, project=project, identity=body.identity_name
+        )
+        if advanced > 0:
+            session.add(
+                ChatroomEvent(
+                    project=project,
+                    timestamp=datetime.now(UTC),
+                    actor=body.identity_name,
+                    action="mark_read_bulk",
+                    thread_id=None,
+                    msg_id=None,
+                    details={"advanced": advanced, "threads_seen": threads_seen},
+                )
+            )
+    return ReadAllResponse(
+        project=project,
+        identity_name=body.identity_name,
+        threads_seen=threads_seen,
+        advanced=advanced,
     )
 
 

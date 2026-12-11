@@ -35,6 +35,7 @@ from spirrow_conclair.schemas import (
     Thread as ThreadSchema,
 )
 from spirrow_conclair.services import integrity as integrity_svc
+from spirrow_conclair.services import read_cursor as read_cursor_svc
 from spirrow_conclair.services.digest import fetch_digest_response
 from spirrow_conclair.services.identity import ViaHttp, note_identity
 from spirrow_conclair.services.msg_id_allocator import allocate_next_msg_id, parse_msg_id
@@ -179,6 +180,15 @@ async def open_thread_impl(
         await session.flush()
         session.add(msg_orm)
         session.add(event_orm)
+        # D-3: the owner has read the propose they just wrote, in the same
+        # transaction (the thread row must exist first: the cursor FK).
+        await read_cursor_svc.advance_after_post(
+            session,
+            project=project,
+            thread_id=body.thread_id,
+            author=body.owner,
+            msg_id=msg_id,
+        )
 
     # The propose is the thread's only msg by construction, so the rollup
     # is known exactly here -- no aggregate round-trip on the write path.
@@ -341,6 +351,11 @@ async def get_thread(
     # different name. Defaults off so no existing caller pays for a field
     # it does not read.
     include_digest: Annotated[bool, Query()] = False,
+    # ``false`` returns the thread and (if asked) the digest without any msg
+    # body, and so moves no read cursor: the "digest only" read
+    # (T-identity-required-and-auto-read-cursor v1 §3, msg-062). Without it a
+    # caller that drops the msgs it was sent would have them marked read.
+    include_messages: Annotated[bool, Query()] = True,
     # Which stored digest to embed. Unpinned by default, which is what makes
     # "give me the summary" work without the caller knowing what styles a
     # producer happens to write; see `services.digest.fetch_digest_response`.
@@ -387,10 +402,13 @@ async def get_thread(
     # `inconsistent_resolved` audit finding -- already reported, and not
     # papered over here). Both are honest; a spurious-second-decide
     # result is not.
-    if mode == "summary" and thread.status == "resolved":
+    summary_filtered = mode == "summary" and thread.status == "resolved"
+    if summary_filtered:
         msg_query = msg_query.where(Message.msg_id == thread.resolved_by_msg)
 
-    msg_rows = (await session.execute(msg_query)).scalars().all()
+    msg_rows = (
+        (await session.execute(msg_query)).scalars().all() if include_messages else []
+    )
 
     # Rollup comes from its own aggregate rather than from len(msg_rows):
     # `summary` mode filters the list down to the decide msg, so counting
@@ -418,12 +436,31 @@ async def get_thread(
         else None
     )
 
-    return ThreadView(
+    view = ThreadView(
         thread=_thread_schema(thread, rollup),
         messages=[MessageSchema.model_validate(m) for m in msg_rows],
         mode=mode,
         digest=digest,
     )
+
+    # D-3 (msg-061): the reader has read the msgs whose body this response
+    # carries, and only up to the first msg after their cursor that it does
+    # not carry (design v1 §3 / v2 §3). The target comes from `msg_rows`
+    # alone, never from a fresh "latest", so a msg posted after the rows
+    # were read stays unread. Nothing moves for a missing or unregistered
+    # identity. Pinned by tests/integration/test_api_auto_read.py.
+    if identity_name and msg_rows:
+        await read_cursor_svc.advance_after_read(
+            session,
+            project=project,
+            thread_id=thread_id,
+            identity=identity_name,
+            returned_msg_ids=[m.msg_id for m in msg_rows],
+            complete=not summary_filtered,
+        )
+        await session.commit()
+
+    return view
 
 
 # --- POST /threads/{thread_id}/close (close_thread shortcut) -------------

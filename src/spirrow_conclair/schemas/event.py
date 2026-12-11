@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from spirrow_conclair.schemas.close_sanction_vocab import UnattributableReason
 
 EventAction = Literal[
-    "open_thread", "post_message", "status_transition", "mark_read",
+    "open_thread", "post_message", "status_transition", "mark_read", "mark_read_bulk",
 ]
 IntegrityIssueType = Literal[
     "missing_propose",
