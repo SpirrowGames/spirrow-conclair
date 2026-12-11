@@ -624,6 +624,10 @@ async def test_unread_inbox_cost_breakdown(
     def _capture(conn, clauseelement, multiparams, params, execution_options):  # type: ignore[no-untyped-def]
         captured.append(clauseelement)
 
+    def _is_identity_bookkeeping(stmt: ClauseElement) -> bool:
+        sql = str(stmt)
+        return "chatroom_identities" in sql or "identity_warnings" in sql
+
     async def _http_unread() -> object:
         r = await client.get(
             f"/v1/projects/{PROJECT}/unread",
@@ -687,9 +691,19 @@ async def test_unread_inbox_cost_breakdown(
             finally:
                 event.remove(app_db._engine.sync_engine, "before_execute", _capture)
             body = response.json()  # type: ignore[attr-defined]
-            statements = list(captured)
+            # The route first records the caller's identity (registry lookup,
+            # and a warning upsert when it is missing / unregistered --
+            # T-identity-required-and-auto-read-cursor PR1). Those statements
+            # touch only the identity tables and are set aside by table name;
+            # the inbox itself must still be exactly two.
+            bookkeeping = [s for s in captured if _is_identity_bookkeeping(s)]
+            statements = [s for s in captured if not _is_identity_bookkeeping(s)]
+            assert len(bookkeeping) <= 2, (
+                f"GET /unread issued {len(bookkeeping)} identity statements; "
+                "expected the registry lookup and at most one warning upsert"
+            )
             assert len(statements) == 2, (
-                f"GET /unread issued {len(statements)} statements; the breakdown "
+                f"GET /unread issued {len(statements)} inbox statements; the breakdown "
                 "below is labelled for exactly two (total count, then page)"
             )
             count_stmt, page_stmt = statements

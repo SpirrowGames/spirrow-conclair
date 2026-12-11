@@ -279,12 +279,19 @@ def _call_sites() -> list[tuple[Path, list[_RowLockSite]]]:
 #:   (T45 PR1, msg-1320 §2: the PK UPSERT is decided after
 #:   ``SELECT ... FOR UPDATE``, for the same race on a different table).
 #:
-#: The two locks are on different tables, so neither covers the other, and a
-#: per-thread lock is still taken at exactly one site. Adding a third entry is
+#: - ``api/identities.py`` -- ``chatroom_identity_registry_meta`` (the
+#:   singleton ``id = 1``), inside ``put_identities``
+#:   (T-identity-required-and-auto-read-cursor v4 §1, msg-068: the PUT branch
+#:   is decided on the generation read under ``SELECT ... FOR UPDATE``, so two
+#:   PUTs run one after the other and the larger generation remains).
+#:
+#: The three locks are on different tables, so none covers another, and a
+#: per-thread lock is still taken at exactly one site. Adding another entry is
 #: a decision that belongs in review, not a line to append quietly.
 _EXPECTED_LOCK_SITES = {
     ("api", "messages.py"),
     ("services", "agent_session.py"),
+    ("api", "identities.py"),
 }
 
 

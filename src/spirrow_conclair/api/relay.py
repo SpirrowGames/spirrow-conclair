@@ -53,6 +53,7 @@ from spirrow_conclair.exceptions import (
 from spirrow_conclair.models import Message
 from spirrow_conclair.schemas.uds import RelayRequest, RelayResponse
 from spirrow_conclair.services import integrity as integrity_svc
+from spirrow_conclair.services.identity import ViaHttp, note_identity
 from spirrow_conclair.services.thread_rollup import msg_num_expr
 
 router = APIRouter(
@@ -150,7 +151,10 @@ async def relay(
     body: RelayRequest,
     session: SessionDep,
     settings: SettingsFromApp,
+    via_http: ViaHttp = False,
 ) -> RelayResponse:
+    if via_http:
+        await note_identity(session, route="uds:relay", identity=body.persona)
     origin_id = thread_id
     check_identifiers(
         project=project,

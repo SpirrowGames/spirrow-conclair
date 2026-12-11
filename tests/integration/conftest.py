@@ -96,8 +96,20 @@ async def _clean_tables(
             text(
                 "TRUNCATE actor_read_cursors, chatroom_events, thread_digests, "
                 "messages, threads, project_control, project_control_history, "
-                "project_summon_history, agent_sessions, message_idempotency_keys "
+                "project_summon_history, agent_sessions, message_idempotency_keys, "
+                "chatroom_identities, identity_warnings "
                 "RESTART IDENTITY CASCADE"
+            )
+        )
+        # The registry meta row is a singleton migration 0015 inserts; it is
+        # reset to "never synced", not truncated (a test that deletes it to
+        # check the 500 gets it back here).
+        await session.execute(
+            text(
+                "INSERT INTO chatroom_identity_registry_meta "
+                "(id, generation, names_sha256, synced_at) VALUES (1, NULL, NULL, NULL) "
+                "ON CONFLICT (id) DO UPDATE SET generation = NULL, "
+                "names_sha256 = NULL, synced_at = NULL"
             )
         )
         await session.commit()

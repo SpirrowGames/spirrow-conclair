@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import Depends
 from pydantic import Field
@@ -61,6 +61,19 @@ class Settings(BaseSettings):
     # Meant to live in a systemd ``RuntimeDirectory`` (mode 0750); the
     # directory's owner / group are checked at deploy time, not here.
     principal_socket_path: str = ""
+
+    # --- identity on chatroom calls (T-identity-required-and-auto-read-cursor) ---
+    #
+    # ``warn`` is the only value this release accepts: a chatroom call whose
+    # identity is missing or not in the registry copy goes through and is
+    # counted in ``identity_warnings`` (v2 §2, msg-064). ``enforce`` (422 for a
+    # missing identity, 403 for an unknown one, and a startup refusal while the
+    # copy has never been synced) is a later PR, proposed only once the
+    # conditions in v2 §2 / v3 §1 hold. Until then ``IDENTITY_ENFORCEMENT=enforce``
+    # fails Settings validation at startup instead of being silently read as
+    # ``warn``: tests/unit/test_identity_registry.py::
+    # test_settings_refuse_enforce_until_it_is_implemented.
+    identity_enforcement: Literal["warn"] = "warn"
 
 
 def get_settings() -> Settings:

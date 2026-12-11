@@ -38,6 +38,7 @@ from spirrow_conclair.services.close_sanction import (
     CLOSE_SANCTION_KEY,
     UNSPECIFIED_SANCTION,
 )
+from spirrow_conclair.services.identity import ViaHttp, note_identity
 from spirrow_conclair.services.msg_id_allocator import allocate_next_msg_id, parse_msg_id
 from spirrow_conclair.services.status_transition import compute_transition
 
@@ -406,7 +407,10 @@ async def post_message(
     thread_id: ThreadIdPath,
     body: PostMessageRequest,
     session: SessionDep,
+    via_http: ViaHttp = False,
 ) -> PostMessageResponse:
+    if via_http:
+        await note_identity(session, route="post_message", identity=body.author)
     return await post_message_impl(project, thread_id, body, session)
 
 
