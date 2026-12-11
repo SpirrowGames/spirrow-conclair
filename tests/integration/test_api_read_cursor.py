@@ -511,7 +511,7 @@ async def test_mark_read_emits_audit_event(client: AsyncClient) -> None:
     assert ev["action"] == "mark_read"
     assert ev["thread_id"] == "T-1"
     assert ev["msg_id"] == "msg-001"
-    assert ev["details"] == {"from": None, "to": "msg-001"}
+    assert ev["details"] == {"from": None, "to": "msg-001", "via": "explicit"}
 
 
 async def test_mark_read_event_records_previous_cursor(client: AsyncClient) -> None:
@@ -529,8 +529,8 @@ async def test_mark_read_event_records_previous_cursor(client: AsyncClient) -> N
     assert body["total"] == 2
     # events come back in timestamp asc order
     first, second = sorted(body["items"], key=lambda e: e["timestamp"])
-    assert first["details"] == {"from": None, "to": "msg-001"}
-    assert second["details"] == {"from": "msg-001", "to": "msg-002"}
+    assert first["details"] == {"from": None, "to": "msg-001", "via": "explicit"}
+    assert second["details"] == {"from": "msg-001", "to": "msg-002", "via": "explicit"}
 
 
 # --- forward-only under concurrency (T-identity-required-and-auto-read-cursor v2 §3)

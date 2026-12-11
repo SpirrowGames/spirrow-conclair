@@ -5,11 +5,14 @@ Two endpoints land here:
   (``MarkReadRequest`` / ``MarkReadResponse``)
 - ``GET /v1/projects/{project}/unread``
   (``UnreadThreadItem`` / ``UnreadListResponse``)
+- ``POST /v1/projects/{project}/read-all``
+  (``ReadAllRequest`` / ``ReadAllResponse``)
 """
 
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -87,3 +90,32 @@ class UnreadListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class ReadAllRequest(BaseModel):
+    """POST /read-all body (T-identity-required-and-auto-read-cursor D-4).
+
+    ``identity_name`` is required: the route is new, so no existing caller
+    relies on omitting it, and "read everything for nobody" means nothing.
+    """
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    identity_name: str = Field(min_length=1, max_length=200)
+
+
+class ReadAllResponse(BaseModel):
+    """POST /read-all response.
+
+    ``threads_seen`` -- threads of the project that have a msg, in the
+    statement's snapshot. ``advanced`` -- cursors that actually moved (a
+    re-run answers 0). ``skipped`` is ``"unknown"`` when the identity is not
+    in the registry copy: nothing is written then, so a mistyped name gets
+    no cursor rows, and the caller can tell "nothing to do" from "not done".
+    """
+
+    project: str
+    identity_name: str
+    threads_seen: int
+    advanced: int
+    skipped: Literal["unknown"] | None = None

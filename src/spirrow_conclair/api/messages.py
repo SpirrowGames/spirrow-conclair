@@ -38,6 +38,7 @@ from spirrow_conclair.services.close_sanction import (
     CLOSE_SANCTION_KEY,
     UNSPECIFIED_SANCTION,
 )
+from spirrow_conclair.services import read_cursor as read_cursor_svc
 from spirrow_conclair.services.identity import ViaHttp, note_identity
 from spirrow_conclair.services.msg_id_allocator import allocate_next_msg_id, parse_msg_id
 from spirrow_conclair.services.status_transition import compute_transition
@@ -391,6 +392,19 @@ async def post_message_in_session(
             msg_id=msg_id,
             details=post_details,
         )
+    )
+    # D-3 (msg-061): the author has read up to their own msg. Same
+    # transaction as the msg, and on every route that writes through here
+    # (post, close, relay); a replayed keyed post returned above and writes
+    # nothing, cursor included. Unregistered authors get no cursor row.
+    # Pinned by tests/integration/test_api_auto_read.py::
+    # test_post_advances_the_author_in_the_same_transaction.
+    await read_cursor_svc.advance_after_post(
+        session,
+        project=project,
+        thread_id=thread.thread_id,
+        author=author,
+        msg_id=msg_id,
     )
 
     return msg_orm, transition_to
