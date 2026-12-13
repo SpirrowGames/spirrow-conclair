@@ -29,19 +29,24 @@ How the rows are made, and why none of them is computed here:
 * ``stored`` requires a 201 and a replay-check ``match`` whose ``author`` and
   ``closes_thread`` are the ones posted. ``refused`` is accepted only for a
   refusal listed in ``ALLOWED_REFUSALS``, and only when its ``details`` name
-  this case's thread, its stored owner and its author. Any other outcome
-  (another status, a 422 from missing evidence, an ``absent`` replay) fails
-  the test, in regeneration too.
+  this case's thread, its stored owner and its author, and replay-check
+  must then answer ``absent``. Any other outcome (another status, a 422 from
+  missing evidence, an ``absent`` replay after a 201, a ``match`` after a
+  refusal) fails the test, in regeneration too.
 
 ``owner_relation=none`` (an owner-less thread) is in the design but cannot be
 built: ``threads.owner`` is NOT NULL (``alembic/versions/0001_initial.py:38``).
-``test_threads_owner_is_not_nullable`` pins that; if it ever fails, add
-``none`` to ``OWNER_RELATIONS``.
+``test_threads_owner_is_not_nullable`` pins that. If it ever fails, the
+``none`` relation needs all three of: an entry in ``OWNER_RELATIONS``, an
+owner-less setup path in ``_run_case`` (every thread is opened with owner
+``OWNER`` today) and a branch in ``_assert_relation``.
 
 Running:
 
-* Normal run: the generated document must equal the committed file, or the
-  test fails and prints the generated document.
+* Normal run: the committed file's text must equal the generated text
+  exactly, or the test fails and prints the generated document. Text, not
+  parsed JSON: Python's ``==`` would take a committed ``0`` for a generated
+  ``false``, and the consumer reads the file's JSON types.
 * ``CONCLAIR_WRITE_CONTRACT_FIXTURE=1``: write the generated document to the
   file instead (the per-case checks above still apply).
 
@@ -187,8 +192,6 @@ def _assert_relation(case: dict[str, Any], owner: str | None, author: str) -> No
         ok = owner == author
     elif relation == "other":
         ok = owner is not None and owner != author
-    elif relation == "none":
-        ok = owner is None
     else:
         raise AssertionError(f"unknown owner_relation {relation!r}")
     assert ok, (
@@ -299,8 +302,9 @@ async def test_replay_contract_fixture_matches_the_real_path(
     assert FIXTURE_PATH.exists(), (
         f"{FIXTURE_PATH} is missing; regenerate with {WRITE_ENV}=1. Generated:\n{generated}"
     )
-    committed = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
-    assert committed == json.loads(generated), (
+    # Exact text: parsed-JSON equality would accept 0 for false and 1 for true.
+    committed = FIXTURE_PATH.read_text(encoding="utf-8")
+    assert committed == generated, (
         f"{FIXTURE_PATH.name} no longer matches what Conclair records. If the change is "
         f"intended, regenerate with {WRITE_ENV}=1 and open the Magickit import follow-up "
         f"(CLAUDE.md, contracts/). Generated:\n{generated}"
@@ -313,7 +317,7 @@ async def test_threads_owner_is_not_nullable(
     """Why ``OWNER_RELATIONS`` has no ``none``: no thread can lack an owner.
 
     If this fails, owner-less threads became possible, and the fixture must
-    gain the ``none`` relation (``_assert_relation`` already checks it).
+    gain the ``none`` relation (see the module docstring for the three places).
     """
     async with session_factory() as s:
         nullable = (
