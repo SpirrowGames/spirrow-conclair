@@ -274,7 +274,10 @@ async def _run_case(
     assert details == {"thread_id": thread_id, "thread_owner": owner, "author": author}, (
         f"case {case}: refusal names another target: {r.text}"
     )
-    assert answer == {"absent": True}, f"case {case}: refused post but replay-check said {answer}"
+    # `is True`, not only `==`: dict equality would accept {"absent": 1}.
+    assert answer == {"absent": True} and answer["absent"] is True, (
+        f"case {case}: refused post but replay-check said {answer}"
+    )
     return {
         "case": case,
         "outcome": "refused",
