@@ -390,6 +390,8 @@ tests/integration/ # 153 cases + 2 perf, testcontainers postgres:16
 
 green の定義は `.mindwire-gate` 1 本（CI の unit step も implementer もこれを実行する）。**コマンドをここに複写しない** — 二箇所になった時点で drift する。
 
+`contracts/` は他 repo が取り込む契約 fixture（`contracts/replay_check_close_records.v1.json` は `tests/integration/test_replay_contract_fixture.py` が実経路から生成・照合し、`CONCLAIR_WRITE_CONTRACT_FIXTURE=1` で再生成）。**`contracts/` が変わる PR では、Magickit 側の取り込みを follow-up として起票すること** — CI が保証するのは Conclair 内の一致だけで、Magickit の古い写しは両 repo とも緑のまま残る。
+
 ## 起動
 
 systemd:
