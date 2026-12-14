@@ -332,7 +332,8 @@ async def test_empty_identity_name_counts_as_missing(client: AsyncClient) -> Non
 async def test_ui_reads_are_not_counted_under_api_routes(client: AsyncClient) -> None:
     """The UI calls the API handlers as functions; ``via_http`` is False there.
 
-    UI reads get their own ``ui:`` counting in the UI follow-up (v2 §2, PR3).
+    UI reads are counted under their own ``ui:`` routes (PR3), never under the
+    API's; per-entry coverage is in ``test_ui_identity.py``.
     """
     await _put(client, 1, ["Bohr"])
     await _open(client)
@@ -340,7 +341,10 @@ async def test_ui_reads_are_not_counted_under_api_routes(client: AsyncClient) ->
     assert r.status_code == 200, r.text
     r = await client.get("/ui/projects/p/threads")
     assert r.status_code == 200, r.text
-    assert _counts(await _warnings(client)) == {}
+    assert _counts(await _warnings(client)) == {
+        ("ui:get_thread", "missing", ""): 1,
+        ("ui:list_threads", "missing", ""): 1,
+    }
 
 
 async def test_warnings_filter_by_route(client: AsyncClient) -> None:

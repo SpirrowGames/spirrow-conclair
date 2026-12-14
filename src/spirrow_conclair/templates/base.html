@@ -32,6 +32,7 @@
             {% endif %}
         </div>
         <div class="nav-user">
+            <div id="viewer-widget" hx-get="/ui/viewer/_widget" hx-trigger="load" hx-swap="outerHTML"></div>
             <label class="author-label">author:</label>
             <input id="author-input" type="text" placeholder="your handle" autocomplete="off">
         </div>

@@ -138,9 +138,10 @@ async def _via_http() -> bool:
 
 #: ``True`` when FastAPI called the handler for an HTTP request, ``False``
 #: (the parameter's default) when another module calls the handler as a plain
-#: function. The web UI calls the API handlers directly; its reads carry no
-#: identity until the UI follow-up (v2 §2, PR3), which counts them under a
-#: ``ui:`` route of its own. Counting them here would put UI traffic under API
-#: route names. Pinned by
-#: ``tests/unit/test_identity_registry.py::test_via_http_is_true_only_through_fastapi``.
+#: function. The web UI calls the API handlers directly and counts its own
+#: requests under ``ui:`` route names (``web.routes``, PR3); counting them here
+#: as well would put UI traffic under API route names and count it twice.
+#: Pinned by
+#: ``tests/unit/test_identity_registry.py::test_via_http_is_true_only_through_fastapi``
+#: and ``tests/integration/test_ui_identity.py::test_each_ui_entry_counts_once_under_its_ui_route``.
 ViaHttp = Annotated[bool, Depends(_via_http)]

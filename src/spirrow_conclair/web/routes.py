@@ -19,6 +19,7 @@ from fastapi import APIRouter, Form, Path, Query, Request
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
+from sqlalchemy import select
 
 from spirrow_conclair import __version__
 from spirrow_conclair.api.control import (
@@ -38,6 +39,7 @@ from spirrow_conclair.api.threads import (
 from spirrow_conclair.config import get_settings
 from spirrow_conclair.db import SessionDep
 from spirrow_conclair.exceptions import ChatroomError, ChatroomNotFoundError
+from spirrow_conclair.models import ChatroomIdentity
 from spirrow_conclair.schemas import (
     CloseThreadRequest,
     OpenThreadRequest,
@@ -46,6 +48,7 @@ from spirrow_conclair.schemas import (
     ThreadStatus,
 )
 from spirrow_conclair.schemas.principal import PRINCIPAL_FIELDS
+from spirrow_conclair.services.identity import is_registered, note_identity
 from spirrow_conclair.web.deps import get_templates
 from spirrow_conclair.web.forms import parse_csv
 
@@ -143,6 +146,124 @@ def _flash_response(
         },
         status_code=status_code,
     )
+
+
+# ---------------------------------------------------------------------------
+# Viewer identity (閲覧者（既読用）) and the ui: identity warnings
+# ---------------------------------------------------------------------------
+#
+# T-identity-required-and-auto-read-cursor PR3: scope v3 (msg-125) on design
+# v2 §2; ruling msg-061 D-2 / D-3 / D-5.
+#
+# The UI calls the /v1 handlers as plain functions, so their own
+# ``note_identity`` (behind ``via_http``) never runs here. Each chatroom UI
+# entry therefore calls ``note_identity`` itself, exactly once per request,
+# under a ``ui:``-prefixed route name -- and nothing else counts it. Pinned per
+# entry (9 entries x missing / unknown / registered) by
+# ``tests/integration/test_ui_identity.py::test_each_ui_entry_counts_once_under_its_ui_route``.
+#
+# Reads take the identity from the ``conclair_identity`` cookie; writes from
+# the form's ``owner`` / ``author``. The two are not linked: changing the
+# navbar author must not silently switch whose cursor a read moves.
+#
+# The cookie is self-declared and unsigned (D-5): it records whose cursor a
+# read moves, and grants nothing.
+
+VIEWER_COOKIE = "conclair_identity"
+#: A year: the choice is a preference, re-made whenever the reader wants.
+VIEWER_COOKIE_MAX_AGE = 365 * 24 * 60 * 60
+
+
+async def _note_ui_read(request: Request, session: SessionDep, route: str) -> str | None:
+    """Count this UI read under ``ui:<route>``; return the reader to use.
+
+    Returns the cookie's name only when it is in the registry copy. An
+    unregistered name is treated as no cookie at all: counted, and no
+    identity is handed on, so no cursor row is made for it.
+    """
+    viewer = request.cookies.get(VIEWER_COOKIE) or None
+    reason = await note_identity(session, route=f"ui:{route}", identity=viewer)
+    return viewer if reason is None else None
+
+
+async def _registry_names(session: SessionDep) -> list[str]:
+    async with session.begin():
+        rows = await session.scalars(
+            select(ChatroomIdentity.name).order_by(ChatroomIdentity.name)
+        )
+        return list(rows)
+
+
+async def _viewer_widget(
+    request: Request,
+    session: SessionDep,
+    *,
+    error: str | None = None,
+    selected: str | None = None,
+    status_code: int = 200,
+    headers: dict[str, str] | None = None,
+) -> HTMLResponse:
+    names = await _registry_names(session)
+    current = selected if selected is not None else request.cookies.get(VIEWER_COOKIE, "")
+    return _render(
+        request,
+        "partials/viewer_widget.html",
+        {
+            "viewer_names": names,
+            # A cookie naming someone the registry no longer has shows as
+            # unselected: that is how the reads treat it too.
+            "viewer": current if current in names else "",
+            "viewer_error": error,
+        },
+        status_code=status_code,
+        headers=headers,
+    )
+
+
+@router.get(
+    "/viewer/_widget",
+    response_class=HTMLResponse,
+    summary="Viewer (read-cursor identity) selector partial",
+)
+async def viewer_widget(request: Request, session: SessionDep) -> HTMLResponse:
+    return await _viewer_widget(request, session)
+
+
+@router.post(
+    "/viewer",
+    response_class=HTMLResponse,
+    summary="Set the viewer identity cookie (registered names only)",
+)
+async def viewer_set(
+    request: Request,
+    session: SessionDep,
+    identity_name: Annotated[str, Form()] = "",
+) -> HTMLResponse:
+    if not identity_name:
+        response = await _viewer_widget(request, session, selected="")
+        response.delete_cookie(VIEWER_COOKIE, path="/", httponly=True, samesite="lax")
+        return response
+    async with session.begin():
+        registered = await is_registered(session, identity_name)
+    if not registered:
+        # Refused, and the cookie is left as it was. Pinned by
+        # tests/integration/test_ui_identity.py::test_set_viewer_refuses_unregistered_name.
+        return await _viewer_widget(
+            request,
+            session,
+            error=f"'{identity_name}' は registry にありません。",
+            status_code=422,
+        )
+    response = await _viewer_widget(request, session, selected=identity_name)
+    response.set_cookie(
+        VIEWER_COOKIE,
+        identity_name,
+        max_age=VIEWER_COOKIE_MAX_AGE,
+        path="/",
+        httponly=True,
+        samesite="lax",
+    )
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -305,6 +426,8 @@ async def threads_page(
     limit: Annotated[int, Query(ge=1, le=1000)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> HTMLResponse:
+    # Titles only: counted, never a cursor (D-3).
+    await _note_ui_read(request, session, "list_threads")
     parsed_status = _parse_status_filter(status)
     result = await api_list_threads(
         project=project,
@@ -345,6 +468,7 @@ async def threads_fragment(
     limit: Annotated[int, Query(ge=1, le=1000)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> HTMLResponse:
+    await _note_ui_read(request, session, "list_threads")
     result = await api_list_threads(
         project=project,
         session=session,
@@ -373,6 +497,7 @@ async def thread_detail_page(
     mode: Annotated[Literal["full", "summary"], Query()] = "full",
     digest: Annotated[bool, Query()] = False,
 ) -> HTMLResponse:
+    viewer = await _note_ui_read(request, session, "get_thread")
     ctx = _base_ctx(project, "threads")
     ctx.update(
         {
@@ -390,6 +515,7 @@ async def thread_detail_page(
             session=session,
             mode=mode,
             include_digest=digest,
+            identity_name=viewer,
         )
     except ChatroomNotFoundError as e:
         ctx.update(
@@ -419,6 +545,9 @@ async def thread_messages_fragment(
     mode: Annotated[Literal["full", "summary"], Query()] = "full",
     digest: Annotated[bool, Query()] = False,
 ) -> HTMLResponse:
+    # The 7-second poll returns bodies to an open page, so it reads like
+    # the page does (D-3).
+    viewer = await _note_ui_read(request, session, "get_thread")
     try:
         view = await api_get_thread(
             project=project,
@@ -426,6 +555,7 @@ async def thread_messages_fragment(
             session=session,
             mode=mode,
             include_digest=digest,
+            identity_name=viewer,
         )
     except ChatroomNotFoundError as e:
         return _flash_response(request, e, status_code=404)
@@ -480,6 +610,7 @@ async def events_page(
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> HTMLResponse:
+    await _note_ui_read(request, session, "events")
     parsed_action = _parse_action(action)
     result = await api_list_events(
         project=project,
@@ -523,6 +654,7 @@ async def events_fragment(
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> HTMLResponse:
+    await _note_ui_read(request, session, "events")
     result = await api_list_events(
         project=project,
         session=session,
@@ -693,12 +825,16 @@ async def threads_open(
     session: SessionDep,
     thread_id: Annotated[str, Form()],
     title: Annotated[str, Form()],
-    owner: Annotated[str, Form()],
     propose_content: Annotated[str, Form()],
+    # Optional at the form layer so a missing owner reaches the count below
+    # and is then refused by OpenThreadRequest (min_length=1) as a flash.
+    owner: Annotated[str, Form()] = "",
     tags: Annotated[str, Form()] = "",
     commit_ref: Annotated[str, Form()] = "",
     role: Annotated[str, Form()] = "",
 ) -> HTMLResponse:
+    # Counted first, like the API counts before it may refuse.
+    await note_identity(session, route="ui:open_thread", identity=owner)
     if (refused := await _principal_field_flash(request)) is not None:
         return refused
     supplied = _gated_claims(role=role)
@@ -742,8 +878,10 @@ async def messages_post(
     thread_id: ThreadIdPath,
     session: SessionDep,
     type: Annotated[str, Form()],
-    author: Annotated[str, Form()],
     content: Annotated[str, Form()],
+    # Optional at the form layer so a missing author is counted, then
+    # refused by PostMessageRequest (min_length=1) as a flash.
+    author: Annotated[str, Form()] = "",
     reply_to: Annotated[str, Form()] = "",
     references_threads: Annotated[str, Form()] = "",
     related_tasks: Annotated[str, Form()] = "",
@@ -754,6 +892,7 @@ async def messages_post(
     owner_override_reason: Annotated[str, Form()] = "",
     naysayer_override_reason: Annotated[str, Form()] = "",
 ) -> HTMLResponse:
+    await note_identity(session, route="ui:post_message", identity=author)
     if (refused := await _principal_field_flash(request)) is not None:
         return refused
     supplied = _gated_claims(
@@ -808,8 +947,10 @@ async def threads_close(
     project: ProjectPath,
     thread_id: ThreadIdPath,
     session: SessionDep,
-    author: Annotated[str, Form()],
     summary_content: Annotated[str, Form()],
+    # Optional at the form layer so a missing author is counted, then
+    # refused by CloseThreadRequest (min_length=1) as a flash.
+    author: Annotated[str, Form()] = "",
     affects_threads: Annotated[str, Form()] = "",
     related_tasks: Annotated[str, Form()] = "",
     tags: Annotated[str, Form()] = "",
@@ -818,6 +959,7 @@ async def threads_close(
     owner_override_reason: Annotated[str, Form()] = "",
     naysayer_override_reason: Annotated[str, Form()] = "",
 ) -> HTMLResponse:
+    await note_identity(session, route="ui:close_thread", identity=author)
     if (refused := await _principal_field_flash(request)) is not None:
         return refused
     supplied = _gated_claims(
