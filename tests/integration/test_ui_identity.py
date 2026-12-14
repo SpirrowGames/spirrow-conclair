@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 import pytest
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -79,18 +79,24 @@ async def _cursor_rows(sf: SF) -> int:
 class Entry:
     name: str
     ui_route: str
-    api_route: str
     read: bool
     #: Sends one request carrying ``identity`` (None = missing): reads through
     #: the cookie, writes through the form's owner / author.
     send: Callable[[AsyncClient, str | None], Awaitable[int]]
 
 
-async def _get(client: AsyncClient, path: str, identity: str | None) -> int:
+async def _get(
+    client: AsyncClient, path: str, identity: str | None, **params: str
+) -> int:
+    return (await _get_r(client, path, identity, **params)).status_code
+
+
+async def _get_r(
+    client: AsyncClient, path: str, identity: str | None, **params: str
+) -> Response:
     cookies = {COOKIE: identity} if identity is not None else None
     client.cookies.clear()
-    r = await client.get(path, cookies=cookies)
-    return r.status_code
+    return await client.get(path, cookies=cookies, params=params or None)
 
 
 def _reader(path: str) -> Callable[[AsyncClient, str | None], Awaitable[int]]:
@@ -125,21 +131,21 @@ async def _send_close(client: AsyncClient, identity: str | None) -> int:
 
 
 ENTRIES = [
-    Entry("threads_page", "ui:list_threads", "list_threads", True,
+    Entry("threads_page", "ui:list_threads", True,
           _reader(f"/ui/projects/{P}/threads")),
-    Entry("threads_fragment", "ui:list_threads", "list_threads", True,
+    Entry("threads_fragment", "ui:list_threads", True,
           _reader(f"/ui/projects/{P}/threads/_rows")),
-    Entry("thread_detail_page", "ui:get_thread", "get_thread", True,
+    Entry("thread_detail_page", "ui:get_thread", True,
           _reader(f"/ui/projects/{P}/threads/T-1")),
-    Entry("thread_messages_fragment", "ui:get_thread", "get_thread", True,
+    Entry("thread_messages_fragment", "ui:get_thread", True,
           _reader(f"/ui/projects/{P}/threads/T-1/_messages")),
-    Entry("events_page", "ui:events", "events", True,
+    Entry("events_page", "ui:events", True,
           _reader(f"/ui/projects/{P}/events")),
-    Entry("events_fragment", "ui:events", "events", True,
+    Entry("events_fragment", "ui:events", True,
           _reader(f"/ui/projects/{P}/events/_rows")),
-    Entry("threads_open", "ui:open_thread", "open_thread", False, _send_open),
-    Entry("messages_post", "ui:post_message", "post_message", False, _send_post),
-    Entry("threads_close", "ui:close_thread", "close_thread", False, _send_close),
+    Entry("threads_open", "ui:open_thread", False, _send_open),
+    Entry("messages_post", "ui:post_message", False, _send_post),
+    Entry("threads_close", "ui:close_thread", False, _send_close),
 ]
 
 CASES = {
@@ -156,8 +162,8 @@ async def test_each_ui_entry_counts_once_under_its_ui_route(
 ) -> None:
     """Obj-6-1 fix_min: per entry, one UI request moves ``ui:<route>`` by
     exactly 1 for a missing / unknown identity and by 0 for a registered
-    one, and the same-named API route by 0 in every case. Reads with a
-    missing / unknown identity make no cursor row."""
+    one, and no other route -- the same-named API route included -- moves
+    at all. Reads with a missing / unknown identity make no cursor row."""
     await _register(client, "Bohr")
     await _open(client)
     await _post(client)
@@ -170,8 +176,6 @@ async def test_each_ui_entry_counts_once_under_its_ui_route(
 
     after = await _counts(session_factory)
     ui_delta = _route_total(after, entry.ui_route) - _route_total(before, entry.ui_route)
-    api_delta = _route_total(after, entry.api_route) - _route_total(before, entry.api_route)
-    assert api_delta == 0
     if expected_reason:
         ((reason, ident),) = expected_reason.items()
         assert ui_delta == 1
@@ -179,7 +183,8 @@ async def test_each_ui_entry_counts_once_under_its_ui_route(
         assert after.get(key, 0) - before.get(key, 0) == 1
     else:
         assert ui_delta == 0
-    # Nothing but this entry's own ui: route moved.
+    # Nothing but this entry's own ui: route moved (this is what pins the
+    # API route's +0: msg-125, PR #47 gate round 1 Obj-1-5).
     changed = {k for k in after if after[k] != before.get(k, 0)}
     assert all(k[0] == entry.ui_route for k in changed), changed
 
@@ -191,19 +196,36 @@ async def test_missing_write_identity_is_counted_then_refused_as_a_flash(
     client: AsyncClient, session_factory: SF
 ) -> None:
     """A UI write without owner / author reaches the count and is then
-    refused by the request schema as a ValidationError flash, not a 422."""
+    refused by the request schema as a ValidationError flash, not a 422 --
+    and refused means nothing was written: no thread opened, no msg posted,
+    the thread not closed (PR #47 gate round 1 Obj-1-3)."""
     await _open(client)
-    for send in (_send_open, _send_post, _send_close):
-        r_status = await send(client, None)
-        assert r_status == 200
-    r = await client.post(
+    r_open = await client.post(
+        f"/ui/projects/{P}/threads",
+        data={"thread_id": "T-NEW", "title": "t", "propose_content": "x"},
+    )
+    r_post = await client.post(
         f"/ui/projects/{P}/threads/T-1/messages", data={"type": "report", "content": "c"}
     )
-    assert "ValidationError" in r.text
+    r_close = await client.post(
+        f"/ui/projects/{P}/threads/T-1/close", data={"summary_content": "done"}
+    )
+    for r in (r_open, r_post, r_close):
+        assert r.status_code == 200, r.text
+        assert "ValidationError" in r.text
+        assert "hx-redirect" not in r.headers
+        assert "hx-trigger" not in r.headers
+        assert "hx-refresh" not in r.headers
+
     counts = await _counts(session_factory)
     assert counts[("ui:open_thread", "missing", "")] == 1
-    assert counts[("ui:post_message", "missing", "")] == 2
+    assert counts[("ui:post_message", "missing", "")] == 1
     assert counts[("ui:close_thread", "missing", "")] == 1
+
+    assert (await client.get(f"/v1/projects/{P}/threads/T-NEW")).status_code == 404
+    thread = (await client.get(f"/v1/projects/{P}/threads/T-1")).json()
+    assert thread["thread"]["status"] != "resolved"
+    assert [m["msg_id"] for m in thread["messages"]] == ["msg-001"]
 
 
 # --- UI reads move the cursor over what they returned (D-3) ---------------
@@ -220,13 +242,84 @@ async def test_registered_viewer_read_advances_to_the_last_returned_msg(
     await _open(client)
     await _post(client)
     await _post(client)
+    # The poll sends the viewer its tab shows (hx-include="#viewer-select");
+    # the page has no such parameter and reads as the cookie.
+    shown = {"identity_name": "Bohr"} if path.endswith("/_messages") else {}
 
-    assert await _get(client, path, "Bohr") == 200
+    assert await _get(client, path, "Bohr", **shown) == 200
     assert await _cursor(session_factory, "Bohr") == "msg-003"
 
     await _post(client)
-    assert await _get(client, path, "Bohr") == 200
+    assert await _get(client, path, "Bohr", **shown) == 200
     assert await _cursor(session_factory, "Bohr") == "msg-004"
+
+
+# --- a browser-wide cookie vs the viewer a tab shows (gate Obj-1-2) ------
+
+POLL = f"/ui/projects/{P}/threads/T-1/_messages"
+
+
+async def test_detail_page_renders_the_viewer_it_read_as_inline(
+    client: AsyncClient,
+) -> None:
+    await _register(client, "Bohr", "Heisenberg")
+    await _open(client)
+    r = await _get_r(client, f"/ui/projects/{P}/threads/T-1", "Bohr")
+    assert r.status_code == 200, r.text
+    assert '<option value="Bohr" selected>' in r.text
+    assert 'hx-get="/ui/viewer/_widget"' not in r.text
+    assert 'hx-include="#viewer-select"' in r.text
+
+
+async def test_poll_moves_no_cursor_when_the_tab_shows_another_viewer(
+    client: AsyncClient, session_factory: SF
+) -> None:
+    """Tab B still shows Bohr; tab A switched the cookie to Heisenberg. B's
+    next poll moves nobody's cursor and carries the widget out-of-band with
+    Heisenberg selected; B's poll after that (now showing Heisenberg) moves
+    Heisenberg's cursor."""
+    await _register(client, "Bohr", "Heisenberg")
+    await _open(client)
+    await _post(client)
+
+    r = await _get_r(client, POLL, "Heisenberg", identity_name="Bohr")
+    assert r.status_code == 200, r.text
+    assert await _cursor_rows(session_factory) == 0
+    assert 'hx-swap-oob="true"' in r.text
+    assert '<option value="Heisenberg" selected>' in r.text
+
+    r = await _get_r(client, POLL, "Heisenberg", identity_name="Heisenberg")
+    assert r.status_code == 200, r.text
+    assert await _cursor(session_factory, "Heisenberg") == "msg-002"
+    assert await _cursor(session_factory, "Bohr") is None
+    assert "hx-swap-oob" not in r.text
+
+
+async def test_poll_moves_no_cursor_after_the_viewer_was_cleared_elsewhere(
+    client: AsyncClient, session_factory: SF
+) -> None:
+    await _register(client, "Bohr")
+    await _open(client)
+
+    r = await _get_r(client, POLL, None, identity_name="Bohr")
+    assert r.status_code == 200, r.text
+    assert await _cursor_rows(session_factory) == 0
+    assert 'hx-swap-oob="true"' in r.text
+    assert '<option value="" selected>' in r.text
+
+
+async def test_poll_from_an_unselected_tab_moves_no_cursor_for_the_cookie(
+    client: AsyncClient, session_factory: SF
+) -> None:
+    """The inverse: the tab shows no viewer, another tab set Bohr."""
+    await _register(client, "Bohr")
+    await _open(client)
+
+    r = await _get_r(client, POLL, "Bohr", identity_name="")
+    assert r.status_code == 200, r.text
+    assert await _cursor_rows(session_factory) == 0
+    assert 'hx-swap-oob="true"' in r.text
+    assert '<option value="Bohr" selected>' in r.text
 
 
 @pytest.mark.parametrize(
@@ -283,6 +376,26 @@ async def test_set_viewer_refuses_unregistered_name(client: AsyncClient) -> None
     assert r.status_code == 422, r.text
     assert "set-cookie" not in r.headers
     assert "Ghost" in r.text
+
+
+async def test_htmx_refusal_is_a_swappable_200_with_the_cookie_restored(
+    client: AsyncClient,
+) -> None:
+    """Gate Obj-1-1: HTMX does not swap a 4xx, so the HTMX refusal is a 200
+    whose widget shows the cookie's viewer (not the refused one) and the
+    error."""
+    await _register(client, "Bohr")
+    client.cookies.clear()
+    r = await client.post(
+        "/ui/viewer",
+        data={"identity_name": "Heisenberg"},
+        headers={"HX-Request": "true"},
+        cookies={COOKIE: "Bohr"},
+    )
+    assert r.status_code == 200, r.text
+    assert "set-cookie" not in r.headers
+    assert '<option value="Bohr" selected>' in r.text
+    assert "'Heisenberg' は registry にありません。" in r.text
 
 
 async def test_set_viewer_refuses_any_name_before_first_sync(client: AsyncClient) -> None:

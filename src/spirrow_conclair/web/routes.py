@@ -48,7 +48,7 @@ from spirrow_conclair.schemas import (
     ThreadStatus,
 )
 from spirrow_conclair.schemas.principal import PRINCIPAL_FIELDS
-from spirrow_conclair.services.identity import is_registered, note_identity
+from spirrow_conclair.services.identity import note_identity
 from spirrow_conclair.web.deps import get_templates
 from spirrow_conclair.web.forms import parse_csv
 
@@ -194,30 +194,24 @@ async def _registry_names(session: SessionDep) -> list[str]:
         return list(rows)
 
 
-async def _viewer_widget(
+def _viewer_ctx(
     request: Request,
-    session: SessionDep,
+    names: list[str],
     *,
-    error: str | None = None,
     selected: str | None = None,
-    status_code: int = 200,
-    headers: dict[str, str] | None = None,
-) -> HTMLResponse:
-    names = await _registry_names(session)
+    error: str | None = None,
+    oob: bool = False,
+) -> dict[str, Any]:
+    """Context for ``partials/viewer_widget.html`` from one registry read."""
     current = selected if selected is not None else request.cookies.get(VIEWER_COOKIE, "")
-    return _render(
-        request,
-        "partials/viewer_widget.html",
-        {
-            "viewer_names": names,
-            # A cookie naming someone the registry no longer has shows as
-            # unselected: that is how the reads treat it too.
-            "viewer": current if current in names else "",
-            "viewer_error": error,
-        },
-        status_code=status_code,
-        headers=headers,
-    )
+    return {
+        "viewer_names": names,
+        # A cookie naming someone the registry no longer has shows as
+        # unselected: that is how the reads treat it too.
+        "viewer": current if current in names else "",
+        "viewer_error": error,
+        "viewer_oob": oob,
+    }
 
 
 @router.get(
@@ -226,7 +220,8 @@ async def _viewer_widget(
     summary="Viewer (read-cursor identity) selector partial",
 )
 async def viewer_widget(request: Request, session: SessionDep) -> HTMLResponse:
-    return await _viewer_widget(request, session)
+    names = await _registry_names(session)
+    return _render(request, "partials/viewer_widget.html", _viewer_ctx(request, names))
 
 
 @router.post(
@@ -239,22 +234,37 @@ async def viewer_set(
     session: SessionDep,
     identity_name: Annotated[str, Form()] = "",
 ) -> HTMLResponse:
+    # One registry read decides membership and renders the options, so the
+    # cookie issued and the list shown come from the same generation.
+    names = await _registry_names(session)
     if not identity_name:
-        response = await _viewer_widget(request, session, selected="")
+        response = _render(
+            request, "partials/viewer_widget.html", _viewer_ctx(request, names, selected="")
+        )
         response.delete_cookie(VIEWER_COOKIE, path="/", httponly=True, samesite="lax")
         return response
-    async with session.begin():
-        registered = await is_registered(session, identity_name)
-    if not registered:
-        # Refused, and the cookie is left as it was. Pinned by
-        # tests/integration/test_ui_identity.py::test_set_viewer_refuses_unregistered_name.
-        return await _viewer_widget(
+    if identity_name not in names:
+        # Refused; the cookie is left as it was and the widget re-renders with
+        # the cookie's selection restored and the error shown. HTMX does not
+        # swap a 4xx by default, so an HTMX request gets the same body as a
+        # 200 -- otherwise the dropdown would keep showing the refused name
+        # while reads went on as the old one. Pinned by
+        # tests/integration/test_ui_identity.py::test_set_viewer_refuses_unregistered_name
+        # and ::test_htmx_refusal_is_a_swappable_200_with_the_cookie_restored.
+        is_htmx = request.headers.get("HX-Request", "").lower() == "true"
+        return _render(
             request,
-            session,
-            error=f"'{identity_name}' は registry にありません。",
-            status_code=422,
+            "partials/viewer_widget.html",
+            _viewer_ctx(
+                request, names, error=f"'{identity_name}' は registry にありません。"
+            ),
+            status_code=200 if is_htmx else 422,
         )
-    response = await _viewer_widget(request, session, selected=identity_name)
+    response = _render(
+        request,
+        "partials/viewer_widget.html",
+        _viewer_ctx(request, names, selected=identity_name),
+    )
     response.set_cookie(
         VIEWER_COOKIE,
         identity_name,
@@ -507,6 +517,10 @@ async def thread_detail_page(
             "can_generate_digest": _via_magickit(request),
         }
     )
+    # Rendered inline rather than loaded afterwards, so the viewer this page
+    # shows is the one its read just used.
+    ctx.update(_viewer_ctx(request, await _registry_names(session)))
+    ctx["viewer_inline"] = True
 
     try:
         view = await api_get_thread(
@@ -544,10 +558,20 @@ async def thread_messages_fragment(
     session: SessionDep,
     mode: Annotated[Literal["full", "summary"], Query()] = "full",
     digest: Annotated[bool, Query()] = False,
+    # The viewer this tab's widget shows (``hx-include="#viewer-select"``).
+    # Absent when the tab shows no select (unsynced / not yet loaded).
+    identity_name: Annotated[str | None, Query(max_length=200)] = None,
 ) -> HTMLResponse:
     # The 7-second poll returns bodies to an open page, so it reads like
-    # the page does (D-3).
+    # the page does (D-3) -- but only as the viewer that page shows. The
+    # cookie is browser-wide, and another tab may have switched or cleared
+    # it since this tab's widget was drawn; then this poll moves no cursor
+    # and carries the current widget out-of-band, so the tab shows the new
+    # viewer before any of its reads move that viewer's cursor. Pinned by
+    # ``tests/integration/test_ui_identity.py::
+    # test_poll_moves_no_cursor_when_the_tab_shows_another_viewer``.
     viewer = await _note_ui_read(request, session, "get_thread")
+    reader = viewer if viewer is not None and identity_name == viewer else None
     try:
         view = await api_get_thread(
             project=project,
@@ -555,16 +579,17 @@ async def thread_messages_fragment(
             session=session,
             mode=mode,
             include_digest=digest,
-            identity_name=viewer,
+            identity_name=reader,
         )
     except ChatroomNotFoundError as e:
         return _flash_response(request, e, status_code=404)
 
-    return _render(
-        request,
-        "partials/message_list.html",
-        _messages_ctx(project, thread_id, view, mode=mode, digest=digest),
-    )
+    ctx = _messages_ctx(project, thread_id, view, mode=mode, digest=digest)
+    # Only when the tab is out of date: swapping the select on every poll
+    # would close a dropdown the reader has open.
+    if (identity_name or "") != (viewer or ""):
+        ctx.update(_viewer_ctx(request, await _registry_names(session), oob=True))
+    return _render(request, "partials/message_list.html", ctx)
 
 
 # ---------------------------------------------------------------------------

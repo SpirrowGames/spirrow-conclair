@@ -2,6 +2,7 @@
     Not the author of posts -- that is the separate author field.
     Unsigned cookie, self-declared (msg-061 D-5). -#}
 <form id="viewer-widget" class="viewer-widget"
+      {% if viewer_oob %}hx-swap-oob="true"{% endif %}
       hx-post="/ui/viewer" hx-trigger="change" hx-swap="outerHTML"
       title="既読の記録だけに使います。投稿の author には使いません。">
     <label class="author-label" for="viewer-select">閲覧者（既読用）:</label>
