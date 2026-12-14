@@ -237,7 +237,9 @@ def _safe_next(value: str | None) -> str:
 async def viewer_widget(request: Request, session: SessionDep) -> HTMLResponse:
     # Loaded by hx-get from pages that move no cursor; HTMX names the page
     # it was loaded into, which is where the form returns to.
-    next_url = _safe_next(request.headers.get("HX-Current-URL"))
+    # HTMX sends the page URL absolute; only its path and query are kept.
+    current = urlsplit(request.headers.get("HX-Current-URL", ""))
+    next_url = _safe_next(current.path + (f"?{current.query}" if current.query else ""))
     names = await _registry_names(session)
     return _render(
         request,
