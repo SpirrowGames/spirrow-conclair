@@ -242,9 +242,9 @@ async def test_registered_viewer_read_advances_to_the_last_returned_msg(
     await _open(client)
     await _post(client)
     await _post(client)
-    # The poll sends the viewer its tab shows (hx-include="#viewer-select");
-    # the page has no such parameter and reads as the cookie.
-    shown = {"identity_name": "Bohr"} if path.endswith("/_messages") else {}
+    # The poll sends the viewer its page was rendered for (hx-vals
+    # shown_viewer); the page itself reads as the cookie.
+    shown = {"shown_viewer": "Bohr"} if path.endswith("/_messages") else {}
 
     assert await _get(client, path, "Bohr", **shown) == 200
     assert await _cursor(session_factory, "Bohr") == "msg-003"
@@ -254,12 +254,18 @@ async def test_registered_viewer_read_advances_to_the_last_returned_msg(
     assert await _cursor(session_factory, "Bohr") == "msg-004"
 
 
-# --- a browser-wide cookie vs the viewer a tab shows (gate Obj-1-2) ------
+# --- a browser-wide cookie vs the viewer a page was drawn for ------------
+#
+# PR #47 gate rounds 1-2. The viewer changes by a form post + redirect, and
+# a page drawn for another viewer is reloaded rather than patched, so the
+# server contract below is all the browser has to follow: a fixed
+# shown_viewer in the poll, an HX-Refresh header on a mismatch, a 303 on a
+# change. No asynchronous response redraws the widget.
 
 POLL = f"/ui/projects/{P}/threads/T-1/_messages"
 
 
-async def test_detail_page_renders_the_viewer_it_read_as_inline(
+async def test_detail_page_renders_the_viewer_it_read_as_and_fixes_it_in_the_poll(
     client: AsyncClient,
 ) -> None:
     await _register(client, "Bohr", "Heisenberg")
@@ -268,58 +274,74 @@ async def test_detail_page_renders_the_viewer_it_read_as_inline(
     assert r.status_code == 200, r.text
     assert '<option value="Bohr" selected>' in r.text
     assert 'hx-get="/ui/viewer/_widget"' not in r.text
-    assert 'hx-include="#viewer-select"' in r.text
+    assert "hx-vals='{\"shown_viewer\": \"Bohr\"}'" in r.text
+    assert 'name="next" value="/ui/projects/p/threads/T-1"' in r.text
+    # The select is not an HTMX trigger and the poll does not read it.
+    assert "hx-include" not in r.text
+    assert 'hx-post="/ui/viewer"' not in r.text
 
 
-async def test_poll_moves_no_cursor_when_the_tab_shows_another_viewer(
-    client: AsyncClient, session_factory: SF
+async def test_detail_page_with_unregistered_cookie_is_drawn_for_nobody(
+    client: AsyncClient,
 ) -> None:
-    """Tab B still shows Bohr; tab A switched the cookie to Heisenberg. B's
-    next poll moves nobody's cursor and carries the widget out-of-band with
-    Heisenberg selected; B's poll after that (now showing Heisenberg) moves
-    Heisenberg's cursor."""
+    await _register(client, "Bohr")
+    await _open(client)
+    r = await _get_r(client, f"/ui/projects/{P}/threads/T-1", "Ghost")
+    assert r.status_code == 200, r.text
+    assert "hx-vals='{\"shown_viewer\": \"\"}'" in r.text
+    assert '<option value="" selected>' in r.text
+
+
+@pytest.mark.parametrize(
+    ("cookie", "shown"),
+    [("Heisenberg", "Bohr"), (None, "Bohr"), ("Bohr", "")],
+    ids=["switched_elsewhere", "cleared_elsewhere", "set_elsewhere"],
+)
+async def test_poll_moves_no_cursor_and_reloads_when_the_page_was_drawn_for_another_viewer(
+    client: AsyncClient, session_factory: SF, cookie: str | None, shown: str
+) -> None:
+    """Another tab changed the browser-wide cookie: this page's poll moves
+    nobody's cursor and asks HTMX to reload the page."""
     await _register(client, "Bohr", "Heisenberg")
     await _open(client)
     await _post(client)
 
-    r = await _get_r(client, POLL, "Heisenberg", identity_name="Bohr")
+    r = await _get_r(client, POLL, cookie, shown_viewer=shown)
     assert r.status_code == 200, r.text
+    assert r.headers.get("hx-refresh") == "true"
     assert await _cursor_rows(session_factory) == 0
-    assert 'hx-swap-oob="true"' in r.text
-    assert '<option value="Heisenberg" selected>' in r.text
 
-    r = await _get_r(client, POLL, "Heisenberg", identity_name="Heisenberg")
+
+async def test_reloaded_page_then_polls_as_the_new_viewer(
+    client: AsyncClient, session_factory: SF
+) -> None:
+    """After the reload the page is drawn for Heisenberg; its poll matches
+    the cookie, moves Heisenberg's cursor and does not reload again."""
+    await _register(client, "Bohr", "Heisenberg")
+    await _open(client)
+    await _post(client)
+
+    page = await _get_r(client, f"/ui/projects/{P}/threads/T-1", "Heisenberg")
+    assert "hx-vals='{\"shown_viewer\": \"Heisenberg\"}'" in page.text
+    await _post(client)
+    r = await _get_r(client, POLL, "Heisenberg", shown_viewer="Heisenberg")
     assert r.status_code == 200, r.text
-    assert await _cursor(session_factory, "Heisenberg") == "msg-002"
+    assert "hx-refresh" not in r.headers
+    assert await _cursor(session_factory, "Heisenberg") == "msg-003"
     assert await _cursor(session_factory, "Bohr") is None
-    assert "hx-swap-oob" not in r.text
 
 
-async def test_poll_moves_no_cursor_after_the_viewer_was_cleared_elsewhere(
+async def test_poll_with_an_unregistered_cookie_on_a_page_for_nobody_does_not_reload(
     client: AsyncClient, session_factory: SF
 ) -> None:
+    """No reload loop: a cookie that resolves to nobody matches a page drawn
+    for nobody."""
     await _register(client, "Bohr")
     await _open(client)
-
-    r = await _get_r(client, POLL, None, identity_name="Bohr")
+    r = await _get_r(client, POLL, "Ghost", shown_viewer="")
     assert r.status_code == 200, r.text
+    assert "hx-refresh" not in r.headers
     assert await _cursor_rows(session_factory) == 0
-    assert 'hx-swap-oob="true"' in r.text
-    assert '<option value="" selected>' in r.text
-
-
-async def test_poll_from_an_unselected_tab_moves_no_cursor_for_the_cookie(
-    client: AsyncClient, session_factory: SF
-) -> None:
-    """The inverse: the tab shows no viewer, another tab set Bohr."""
-    await _register(client, "Bohr")
-    await _open(client)
-
-    r = await _get_r(client, POLL, "Bohr", identity_name="")
-    assert r.status_code == 200, r.text
-    assert await _cursor_rows(session_factory) == 0
-    assert 'hx-swap-oob="true"' in r.text
-    assert '<option value="Bohr" selected>' in r.text
 
 
 @pytest.mark.parametrize(
@@ -350,18 +372,27 @@ async def test_widget_shows_unsynced_and_no_select_while_registry_is_empty(
 async def test_widget_lists_registry_names_and_marks_the_cookie(client: AsyncClient) -> None:
     await _register(client, "Heisenberg", "Bohr")
     client.cookies.clear()
-    r = await client.get("/ui/viewer/_widget", cookies={COOKIE: "Bohr"})
+    r = await client.get(
+        "/ui/viewer/_widget",
+        cookies={COOKIE: "Bohr"},
+        headers={"HX-Current-URL": "http://localhost/ui/projects/p/events?limit=5"},
+    )
     assert r.status_code == 200, r.text
     assert "閲覧者（既読用）" in r.text
     assert '<option value="Bohr" selected>' in r.text
     assert '<option value="Heisenberg" >' in r.text
+    assert 'method="post" action="/ui/viewer"' in r.text
+    assert 'name="next" value="/ui/projects/p/events?limit=5"' in r.text
     assert "未同期" not in r.text
 
 
-async def test_set_viewer_sets_the_cookie_for_a_registered_name(client: AsyncClient) -> None:
+async def test_set_viewer_sets_the_cookie_and_returns_to_the_page(client: AsyncClient) -> None:
     await _register(client, "Bohr")
-    r = await client.post("/ui/viewer", data={"identity_name": "Bohr"})
-    assert r.status_code == 200, r.text
+    r = await client.post(
+        "/ui/viewer", data={"identity_name": "Bohr", "next": "/ui/projects/p/threads/T-1"}
+    )
+    assert r.status_code == 303, r.text
+    assert r.headers["location"] == "/ui/projects/p/threads/T-1"
     set_cookie = r.headers["set-cookie"]
     assert set_cookie.startswith(f"{COOKIE}=Bohr;")
     lowered = set_cookie.lower()
@@ -370,32 +401,36 @@ async def test_set_viewer_sets_the_cookie_for_a_registered_name(client: AsyncCli
     assert "samesite=lax" in lowered
 
 
-async def test_set_viewer_refuses_unregistered_name(client: AsyncClient) -> None:
-    await _register(client, "Bohr")
-    r = await client.post("/ui/viewer", data={"identity_name": "Ghost"})
-    assert r.status_code == 422, r.text
-    assert "set-cookie" not in r.headers
-    assert "Ghost" in r.text
-
-
-async def test_htmx_refusal_is_a_swappable_200_with_the_cookie_restored(
-    client: AsyncClient,
+@pytest.mark.parametrize(
+    "next_value",
+    ["https://evil.example/ui/x", "//evil.example/ui/x", "/v1/projects", "", "javascript:x"],
+)
+async def test_set_viewer_returns_only_to_a_ui_path(
+    client: AsyncClient, next_value: str
 ) -> None:
-    """Gate Obj-1-1: HTMX does not swap a 4xx, so the HTMX refusal is a 200
-    whose widget shows the cookie's viewer (not the refused one) and the
-    error."""
+    await _register(client, "Bohr")
+    r = await client.post("/ui/viewer", data={"identity_name": "Bohr", "next": next_value})
+    assert r.status_code == 303, r.text
+    assert r.headers["location"] == "/ui/"
+
+
+async def test_set_viewer_refuses_unregistered_name(client: AsyncClient) -> None:
+    """Refused with a page saying so; the cookie is untouched and nothing
+    redirects, so the browser does not go on as if it had changed."""
     await _register(client, "Bohr")
     client.cookies.clear()
     r = await client.post(
         "/ui/viewer",
-        data={"identity_name": "Heisenberg"},
-        headers={"HX-Request": "true"},
+        data={"identity_name": "Ghost", "next": "/ui/projects/p/threads/T-1"},
         cookies={COOKIE: "Bohr"},
     )
-    assert r.status_code == 200, r.text
+    assert r.status_code == 422, r.text
     assert "set-cookie" not in r.headers
+    assert "location" not in r.headers
+    assert "<strong>'Ghost'</strong> は registry にありません" in r.text
+    assert '<a href="/ui/projects/p/threads/T-1">' in r.text
+    # The page's own widget shows the viewer still in force.
     assert '<option value="Bohr" selected>' in r.text
-    assert "&#39;Heisenberg&#39; は registry にありません。" in r.text
 
 
 async def test_set_viewer_refuses_any_name_before_first_sync(client: AsyncClient) -> None:
@@ -406,8 +441,8 @@ async def test_set_viewer_refuses_any_name_before_first_sync(client: AsyncClient
 
 async def test_set_viewer_empty_clears_the_cookie(client: AsyncClient) -> None:
     await _register(client, "Bohr")
-    r = await client.post("/ui/viewer", data={"identity_name": ""})
-    assert r.status_code == 200, r.text
+    r = await client.post("/ui/viewer", data={"identity_name": "", "next": "/ui/"})
+    assert r.status_code == 303, r.text
     set_cookie = r.headers["set-cookie"].lower()
     assert set_cookie.startswith(f"{COOKIE}=")
     assert "max-age=0" in set_cookie

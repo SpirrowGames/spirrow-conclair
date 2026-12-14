@@ -1,22 +1,21 @@
 {#- 閲覧者（既読用）: whose read cursor this browser's reads move.
     Not the author of posts -- that is the separate author field.
-    Unsigned cookie, self-declared (msg-061 D-5). -#}
-<form id="viewer-widget" class="viewer-widget"
-      {% if viewer_oob %}hx-swap-oob="true"{% endif %}
-      hx-post="/ui/viewer" hx-trigger="change" hx-swap="outerHTML"
+    Unsigned cookie, self-declared (msg-061 D-5).
+    A plain form post and redirect, not HTMX: the page is re-rendered for
+    the chosen viewer, so no in-flight response can redraw it afterwards. -#}
+<form id="viewer-widget" class="viewer-widget" method="post" action="/ui/viewer"
       title="既読の記録だけに使います。投稿の author には使いません。">
     <label class="author-label" for="viewer-select">閲覧者（既読用）:</label>
     {% if viewer_names %}
-    <select id="viewer-select" name="identity_name">
+    <input type="hidden" name="next" value="{{ viewer_next }}">
+    <select id="viewer-select" name="identity_name" onchange="this.form.submit()">
         <option value="" {% if not viewer %}selected{% endif %}>（未選択）</option>
         {% for name in viewer_names %}
         <option value="{{ name }}" {% if name == viewer %}selected{% endif %}>{{ name }}</option>
         {% endfor %}
     </select>
+    <noscript><button type="submit" class="btn btn-sm">set</button></noscript>
     {% else %}
     <span class="viewer-unsynced">未同期</span>
-    {% endif %}
-    {% if viewer_error %}
-    <span class="viewer-error">{{ viewer_error }}</span>
     {% endif %}
 </form>

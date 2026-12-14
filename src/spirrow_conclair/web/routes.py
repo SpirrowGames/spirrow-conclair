@@ -13,10 +13,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Form, Path, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 from sqlalchemy import select
@@ -168,6 +168,13 @@ def _flash_response(
 #
 # The cookie is self-declared and unsigned (D-5): it records whose cursor a
 # read moves, and grants nothing.
+#
+# The viewer is changed by an ordinary form post and a redirect: the whole
+# page is re-rendered for the new viewer, so what a tab shows never depends
+# on the order in which asynchronous responses arrive (PR #47 gate rounds 1-2).
+# A tab drawn for another viewer than the cookie now names -- the cookie is
+# browser-wide, so another tab may have changed it -- is reloaded by its next
+# message poll, which moves no cursor (see ``thread_messages_fragment``).
 
 VIEWER_COOKIE = "conclair_identity"
 #: A year: the choice is a preference, re-made whenever the reader wants.
@@ -199,8 +206,7 @@ def _viewer_ctx(
     names: list[str],
     *,
     selected: str | None = None,
-    error: str | None = None,
-    oob: bool = False,
+    next_url: str = "/ui/",
 ) -> dict[str, Any]:
     """Context for ``partials/viewer_widget.html`` from one registry read."""
     current = selected if selected is not None else request.cookies.get(VIEWER_COOKIE, "")
@@ -209,9 +215,18 @@ def _viewer_ctx(
         # A cookie naming someone the registry no longer has shows as
         # unselected: that is how the reads treat it too.
         "viewer": current if current in names else "",
-        "viewer_error": error,
-        "viewer_oob": oob,
+        "viewer_next": next_url,
     }
+
+
+def _safe_next(value: str | None) -> str:
+    """A same-site ``/ui/`` path to return to, else ``/ui/`` (no open redirect)."""
+    if not value:
+        return "/ui/"
+    parts = urlsplit(value)
+    if parts.scheme or parts.netloc or not parts.path.startswith("/ui/"):
+        return "/ui/"
+    return parts.path + (f"?{parts.query}" if parts.query else "")
 
 
 @router.get(
@@ -220,59 +235,55 @@ def _viewer_ctx(
     summary="Viewer (read-cursor identity) selector partial",
 )
 async def viewer_widget(request: Request, session: SessionDep) -> HTMLResponse:
+    # Loaded by hx-get from pages that move no cursor; HTMX names the page
+    # it was loaded into, which is where the form returns to.
+    next_url = _safe_next(request.headers.get("HX-Current-URL"))
     names = await _registry_names(session)
-    return _render(request, "partials/viewer_widget.html", _viewer_ctx(request, names))
+    return _render(
+        request,
+        "partials/viewer_widget.html",
+        _viewer_ctx(request, names, next_url=next_url),
+    )
 
 
 @router.post(
     "/viewer",
     response_class=HTMLResponse,
+    response_model=None,
     summary="Set the viewer identity cookie (registered names only)",
 )
 async def viewer_set(
     request: Request,
     session: SessionDep,
     identity_name: Annotated[str, Form()] = "",
-) -> HTMLResponse:
-    # One registry read decides membership and renders the options, so the
-    # cookie issued and the list shown come from the same generation.
+    next: Annotated[str, Form()] = "/ui/",  # noqa: A002 -- the form field name
+) -> HTMLResponse | RedirectResponse:
+    """Set or clear the cookie and send the browser back to the page.
+
+    One registry read decides membership. An unregistered name is refused
+    with a 422 page and leaves the cookie as it was. Pinned by
+    ``tests/integration/test_ui_identity.py::test_set_viewer_refuses_unregistered_name``.
+    """
+    target = _safe_next(next)
     names = await _registry_names(session)
-    if not identity_name:
-        response = _render(
-            request, "partials/viewer_widget.html", _viewer_ctx(request, names, selected="")
+    if identity_name and identity_name not in names:
+        ctx = _base_ctx(None, "viewer")
+        ctx.update(_viewer_ctx(request, names, next_url=target))
+        ctx.update({"viewer_refused": identity_name, "viewer_back": target})
+        ctx["viewer_inline"] = True
+        return _render(request, "viewer_refused.html", ctx, status_code=422)
+    response = RedirectResponse(target, status_code=303)
+    if identity_name:
+        response.set_cookie(
+            VIEWER_COOKIE,
+            identity_name,
+            max_age=VIEWER_COOKIE_MAX_AGE,
+            path="/",
+            httponly=True,
+            samesite="lax",
         )
+    else:
         response.delete_cookie(VIEWER_COOKIE, path="/", httponly=True, samesite="lax")
-        return response
-    if identity_name not in names:
-        # Refused; the cookie is left as it was and the widget re-renders with
-        # the cookie's selection restored and the error shown. HTMX does not
-        # swap a 4xx by default, so an HTMX request gets the same body as a
-        # 200 -- otherwise the dropdown would keep showing the refused name
-        # while reads went on as the old one. Pinned by
-        # tests/integration/test_ui_identity.py::test_set_viewer_refuses_unregistered_name
-        # and ::test_htmx_refusal_is_a_swappable_200_with_the_cookie_restored.
-        is_htmx = request.headers.get("HX-Request", "").lower() == "true"
-        return _render(
-            request,
-            "partials/viewer_widget.html",
-            _viewer_ctx(
-                request, names, error=f"'{identity_name}' は registry にありません。"
-            ),
-            status_code=200 if is_htmx else 422,
-        )
-    response = _render(
-        request,
-        "partials/viewer_widget.html",
-        _viewer_ctx(request, names, selected=identity_name),
-    )
-    response.set_cookie(
-        VIEWER_COOKIE,
-        identity_name,
-        max_age=VIEWER_COOKIE_MAX_AGE,
-        path="/",
-        httponly=True,
-        samesite="lax",
-    )
     return response
 
 
@@ -517,10 +528,20 @@ async def thread_detail_page(
             "can_generate_digest": _via_magickit(request),
         }
     )
-    # Rendered inline rather than loaded afterwards, so the viewer this page
-    # shows is the one its read just used.
-    ctx.update(_viewer_ctx(request, await _registry_names(session)))
+    # Rendered inline rather than loaded afterwards, and from the viewer
+    # this read resolved (not a second look at the cookie), so the page
+    # shows the one its read used. ``shown_viewer`` goes back with every
+    # poll of this page.
+    next_url = _safe_next(
+        request.url.path + (f"?{request.url.query}" if request.url.query else "")
+    )
+    ctx.update(
+        _viewer_ctx(
+            request, await _registry_names(session), selected=viewer or "", next_url=next_url
+        )
+    )
     ctx["viewer_inline"] = True
+    ctx["shown_viewer"] = viewer or ""
 
     try:
         view = await api_get_thread(
@@ -558,26 +579,19 @@ async def thread_messages_fragment(
     session: SessionDep,
     mode: Annotated[Literal["full", "summary"], Query()] = "full",
     digest: Annotated[bool, Query()] = False,
-    # The viewer this tab's widget shows (``hx-include="#viewer-select"``).
-    # Absent when the tab shows no select (unsynced / not yet loaded).
-    identity_name: Annotated[str | None, Query(max_length=200)] = None,
+    # The viewer the page was rendered for, fixed in its hx-vals at render
+    # time -- not the live select, which may hold a choice still being posted.
+    shown_viewer: Annotated[str, Query(max_length=200)] = "",
 ) -> HTMLResponse:
     # The 7-second poll returns bodies to an open page, so it reads like
-    # the page does (D-3) -- but only as the viewer that page shows. The
-    # cookie is browser-wide, and another tab may have switched or cleared
-    # it since this tab's widget was drawn; then this poll moves no cursor
-    # and carries the current widget out-of-band, so the tab shows the new
-    # viewer before any of its reads move that viewer's cursor. Pinned by
+    # the page does (D-3) -- but only as the viewer that page was rendered
+    # for. If the cookie now resolves to someone else (another tab switched
+    # or cleared it), this poll moves no cursor and tells HTMX to reload the
+    # page, which re-renders it for the cookie's viewer. Pinned by
     # ``tests/integration/test_ui_identity.py::
-    # test_poll_moves_no_cursor_when_the_tab_shows_another_viewer``.
+    # test_poll_moves_no_cursor_and_reloads_when_the_page_was_drawn_for_another_viewer``.
     viewer = await _note_ui_read(request, session, "get_thread")
-    reader = viewer if viewer is not None and identity_name == viewer else None
-    # Only when the tab is out of date: swapping the select on every poll
-    # would close a dropdown the reader has open. Read before get_thread,
-    # which may leave the session in a transaction it began.
-    widget_ctx: dict[str, Any] = {}
-    if (identity_name or "") != (viewer or ""):
-        widget_ctx = _viewer_ctx(request, await _registry_names(session), oob=True)
+    stale = shown_viewer != (viewer or "")
     try:
         view = await api_get_thread(
             project=project,
@@ -585,14 +599,17 @@ async def thread_messages_fragment(
             session=session,
             mode=mode,
             include_digest=digest,
-            identity_name=reader,
+            identity_name=None if stale else viewer,
         )
     except ChatroomNotFoundError as e:
         return _flash_response(request, e, status_code=404)
 
-    ctx = _messages_ctx(project, thread_id, view, mode=mode, digest=digest)
-    ctx.update(widget_ctx)
-    return _render(request, "partials/message_list.html", ctx)
+    return _render(
+        request,
+        "partials/message_list.html",
+        _messages_ctx(project, thread_id, view, mode=mode, digest=digest),
+        headers={"HX-Refresh": "true"} if stale else None,
+    )
 
 
 # ---------------------------------------------------------------------------

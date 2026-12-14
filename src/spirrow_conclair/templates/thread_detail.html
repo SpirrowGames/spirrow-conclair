@@ -107,7 +107,7 @@
     <div id="messages"
          hx-get="/ui/projects/{{ project }}/threads/{{ thread_id }}/_messages?mode={{ mode }}{% if digest %}&amp;digest=1{% endif %}"
          hx-trigger="load delay:50ms, every 7s, messagePosted from:body, digestGenerated from:body"
-         hx-include="#viewer-select"
+         hx-vals='{{ {"shown_viewer": shown_viewer} | tojson }}'
          hx-swap="innerHTML">
         {% include "partials/message_list.html" %}
     </div>

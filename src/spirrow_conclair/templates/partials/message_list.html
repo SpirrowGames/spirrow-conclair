@@ -35,9 +35,3 @@
     <p class="muted">no messages yet</p>
 {% endif %}
 {% endif %}
-{#- The poll response carries the current viewer widget out-of-band, so a tab
-    whose viewer was switched in another tab shows the new one (see
-    thread_messages_fragment). Not set on the page's own include. -#}
-{% if viewer_oob %}
-{% include "partials/viewer_widget.html" %}
-{% endif %}
