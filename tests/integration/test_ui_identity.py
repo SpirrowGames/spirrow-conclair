@@ -395,7 +395,7 @@ async def test_htmx_refusal_is_a_swappable_200_with_the_cookie_restored(
     assert r.status_code == 200, r.text
     assert "set-cookie" not in r.headers
     assert '<option value="Bohr" selected>' in r.text
-    assert "'Heisenberg' は registry にありません。" in r.text
+    assert "&#39;Heisenberg&#39; は registry にありません。" in r.text
 
 
 async def test_set_viewer_refuses_any_name_before_first_sync(client: AsyncClient) -> None:

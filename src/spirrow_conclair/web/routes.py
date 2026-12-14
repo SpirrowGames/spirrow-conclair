@@ -572,6 +572,12 @@ async def thread_messages_fragment(
     # test_poll_moves_no_cursor_when_the_tab_shows_another_viewer``.
     viewer = await _note_ui_read(request, session, "get_thread")
     reader = viewer if viewer is not None and identity_name == viewer else None
+    # Only when the tab is out of date: swapping the select on every poll
+    # would close a dropdown the reader has open. Read before get_thread,
+    # which may leave the session in a transaction it began.
+    widget_ctx: dict[str, Any] = {}
+    if (identity_name or "") != (viewer or ""):
+        widget_ctx = _viewer_ctx(request, await _registry_names(session), oob=True)
     try:
         view = await api_get_thread(
             project=project,
@@ -585,10 +591,7 @@ async def thread_messages_fragment(
         return _flash_response(request, e, status_code=404)
 
     ctx = _messages_ctx(project, thread_id, view, mode=mode, digest=digest)
-    # Only when the tab is out of date: swapping the select on every poll
-    # would close a dropdown the reader has open.
-    if (identity_name or "") != (viewer or ""):
-        ctx.update(_viewer_ctx(request, await _registry_names(session), oob=True))
+    ctx.update(widget_ctx)
     return _render(request, "partials/message_list.html", ctx)
 
 
