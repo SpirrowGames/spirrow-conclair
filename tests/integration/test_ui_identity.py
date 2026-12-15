@@ -280,11 +280,15 @@ async def test_detail_page_renders_the_viewer_it_read_as_and_fixes_it_in_the_pol
     # shown read-only and switched on its own page -- no viewer form, no
     # select and no switch script here.
     assert '<strong class="viewer-active">Bohr</strong>' in r.text
-    assert 'href="/ui/viewer?next=/ui/projects/p/threads/T-1">変更</a>' in r.text
+    assert (
+        'href="/ui/viewer?next=/ui/projects/p/threads/T-1" target="_blank" rel="noopener">変更</a>'
+    ) in r.text
     assert 'action="/ui/viewer"' not in r.text
     assert 'id="viewer-select"' not in r.text
     assert "onsubmit" not in r.text
     assert "<textarea" in r.text  # the draft this protects
+    # Round 6: the switch page opens in a new tab (asserted on the link
+    # above), so this tab -- and its draft -- is never navigated away from.
 
 
 async def test_detail_page_with_unregistered_cookie_is_drawn_for_nobody(
@@ -383,7 +387,9 @@ async def test_widget_shows_unsynced_and_no_select_while_registry_is_empty(
     assert "<select" not in r.text
 
 
-async def test_widget_lists_registry_names_and_marks_the_cookie(client: AsyncClient) -> None:
+async def test_widget_shows_active_viewer_and_links_to_switch_page(
+    client: AsyncClient,
+) -> None:
     await _register(client, "Heisenberg", "Bohr")
     client.cookies.clear()
     r = await client.get(
@@ -394,7 +400,10 @@ async def test_widget_lists_registry_names_and_marks_the_cookie(client: AsyncCli
     assert r.status_code == 200, r.text
     assert "閲覧者（既読用）" in r.text
     assert '<strong class="viewer-active">Bohr</strong>' in r.text
-    assert 'href="/ui/viewer?next=/ui/projects/p/events%3Flimit%3D5">変更</a>' in r.text
+    assert (
+        'href="/ui/viewer?next=/ui/projects/p/events%3Flimit%3D5"'
+        ' target="_blank" rel="noopener">変更</a>'
+    ) in r.text
     # Read-only: the navbar carries no switch form (round 5).
     assert "<select" not in r.text
     assert "<form" not in r.text
@@ -505,7 +514,9 @@ async def test_malformed_return_url_falls_back_to_ui(
     await _register(client, "Bohr")
     r = await client.get("/ui/viewer/_widget", headers={"HX-Current-URL": current_url})
     assert r.status_code == 200, r.text
-    assert 'href="/ui/viewer?next=/ui/">変更</a>' in r.text
+    assert (
+        'href="/ui/viewer?next=/ui/" target="_blank" rel="noopener">変更</a>'
+    ) in r.text
 
 
 async def test_set_viewer_refuses_unregistered_name(client: AsyncClient) -> None:

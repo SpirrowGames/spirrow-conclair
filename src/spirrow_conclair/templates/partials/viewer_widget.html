@@ -4,13 +4,17 @@
     Read-only here: this navbar sits on pages that hold unsent drafts, so
     it only shows the viewer in force and links to the switch page
     (GET /ui/viewer, partials/viewer_form.html), which holds no draft
-    (PR #47 gate round 5). No script runs on a switch. -#}
+    and opens in a new tab (PR #47 gate rounds 5-6). No script runs on a
+    switch. -#}
 <div id="viewer-widget" class="viewer-widget"
      title="既読の記録だけに使います。投稿の author には使いません。">
     <span class="author-label">閲覧者（既読用）:</span>
     {% if viewer_names %}
     <strong class="viewer-active">{% if viewer %}{{ viewer }}{% else %}（未選択）{% endif %}</strong>
-    <a class="btn btn-sm btn-ghost viewer-change" href="/ui/viewer?next={{ viewer_next | urlencode }}">変更</a>
+    {#- A new tab, so the page holding a draft is never navigated away
+        from; after a switch, that page's poll shows the stale-viewer
+        banner (PR #47 gate round 6). -#}
+    <a class="btn btn-sm btn-ghost viewer-change" href="/ui/viewer?next={{ viewer_next | urlencode }}" target="_blank" rel="noopener">変更</a>
     {% else %}
     <span class="viewer-unsynced">未同期</span>
     {% endif %}
