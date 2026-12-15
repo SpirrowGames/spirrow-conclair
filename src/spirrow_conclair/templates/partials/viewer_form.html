@@ -1,0 +1,14 @@
+{#- The viewer switch itself: a plain form post and a 303 back to `next`.
+    Rendered only on the switch page and its refusal page, neither of
+    which holds a draft, so submitting it discards nothing. -#}
+<form id="viewer-form" class="viewer-form stack-form" method="post" action="/ui/viewer">
+    <input type="hidden" name="next" value="{{ viewer_next }}">
+    <label class="author-label" for="viewer-select">閲覧者（既読用）:</label>
+    <select id="viewer-select" name="identity_name">
+        <option value="" {% if not viewer %}selected{% endif %}>（未選択）</option>
+        {% for name in viewer_names %}
+        <option value="{{ name }}" {% if name == viewer %}selected{% endif %}>{{ name }}</option>
+        {% endfor %}
+    </select>
+    <button type="submit" class="btn btn-sm">切替</button>
+</form>

@@ -13,12 +13,13 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 from fastapi import APIRouter, Form, Path, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
+from sqlalchemy import select
 
 from spirrow_conclair import __version__
 from spirrow_conclair.api.control import (
@@ -38,6 +39,7 @@ from spirrow_conclair.api.threads import (
 from spirrow_conclair.config import get_settings
 from spirrow_conclair.db import SessionDep
 from spirrow_conclair.exceptions import ChatroomError, ChatroomNotFoundError
+from spirrow_conclair.models import ChatroomIdentity
 from spirrow_conclair.schemas import (
     CloseThreadRequest,
     OpenThreadRequest,
@@ -46,6 +48,7 @@ from spirrow_conclair.schemas import (
     ThreadStatus,
 )
 from spirrow_conclair.schemas.principal import PRINCIPAL_FIELDS
+from spirrow_conclair.services.identity import note_identity
 from spirrow_conclair.web.deps import get_templates
 from spirrow_conclair.web.forms import parse_csv
 
@@ -143,6 +146,199 @@ def _flash_response(
         },
         status_code=status_code,
     )
+
+
+# ---------------------------------------------------------------------------
+# Viewer identity (閲覧者（既読用）) and the ui: identity warnings
+# ---------------------------------------------------------------------------
+#
+# T-identity-required-and-auto-read-cursor PR3: scope v3 (msg-125) on design
+# v2 §2; ruling msg-061 D-2 / D-3 / D-5.
+#
+# The UI calls the /v1 handlers as plain functions, so their own
+# ``note_identity`` (behind ``via_http``) never runs here. Each chatroom UI
+# entry therefore calls ``note_identity`` itself, exactly once per request,
+# under a ``ui:``-prefixed route name -- and nothing else counts it. Pinned per
+# entry (9 entries x missing / unknown / registered) by
+# ``tests/integration/test_ui_identity.py::test_each_ui_entry_counts_once_under_its_ui_route``.
+#
+# Reads take the identity from the ``conclair_identity`` cookie; writes from
+# the form's ``owner`` / ``author``. The two are not linked: changing the
+# navbar author must not silently switch whose cursor a read moves.
+#
+# The cookie is self-declared and unsigned (D-5): it records whose cursor a
+# read moves, and grants nothing.
+#
+# The viewer is changed on its own page (GET /ui/viewer), not from the
+# navbar: the navbar sits on pages that hold unsent drafts and only shows the
+# viewer in force (PR #47 gate round 5). The change itself is an ordinary
+# form post and a redirect: the whole
+# page is re-rendered for the new viewer, so what a tab shows never depends
+# on the order in which asynchronous responses arrive (PR #47 gate rounds 1-2).
+# A tab drawn for another viewer than the cookie now names -- the cookie is
+# browser-wide, so another tab may have changed it -- is not reloaded: its
+# next message poll moves no cursor and shows a reload banner, so an unsent
+# post survives (see ``thread_messages_fragment``; PR #47 gate round 3).
+
+VIEWER_COOKIE = "conclair_identity"
+#: A year: the choice is a preference, re-made whenever the reader wants.
+VIEWER_COOKIE_MAX_AGE = 365 * 24 * 60 * 60
+
+
+async def _note_ui_read(request: Request, session: SessionDep, route: str) -> str | None:
+    """Count this UI read under ``ui:<route>``; return the reader to use.
+
+    Returns the cookie's name only when it is in the registry copy. An
+    unregistered name is treated as no cookie at all: counted, and no
+    identity is handed on, so no cursor row is made for it.
+    """
+    viewer = request.cookies.get(VIEWER_COOKIE) or None
+    reason = await note_identity(session, route=f"ui:{route}", identity=viewer)
+    return viewer if reason is None else None
+
+
+async def _registry_names(session: SessionDep) -> list[str]:
+    async with session.begin():
+        rows = await session.scalars(
+            select(ChatroomIdentity.name).order_by(ChatroomIdentity.name)
+        )
+        return list(rows)
+
+
+def _viewer_ctx(
+    request: Request,
+    names: list[str],
+    *,
+    selected: str | None = None,
+    next_url: str = "/ui/",
+) -> dict[str, Any]:
+    """Context for ``partials/viewer_widget.html`` from one registry read."""
+    current = selected if selected is not None else request.cookies.get(VIEWER_COOKIE, "")
+    return {
+        "viewer_names": names,
+        # A cookie naming someone the registry no longer has shows as
+        # unselected: that is how the reads treat it too.
+        "viewer": current if current in names else "",
+        "viewer_next": next_url,
+    }
+
+
+def _safe_next(value: str | None) -> str:
+    """A same-site ``/ui/`` path to return to, else ``/ui/`` (no open redirect).
+
+    The ``/ui/`` prefix is judged on the path a browser would resolve: a
+    dot segment (``.``/``..``, also percent-encoded, at any decoding depth)
+    or a backslash (which browsers read as ``/``) is refused, and so is a
+    value ``urlsplit`` cannot parse. Pinned by
+    ``tests/integration/test_ui_identity.py::test_set_viewer_returns_only_to_a_ui_path``
+    and ``::test_malformed_return_url_falls_back_to_ui``.
+    """
+    if not value:
+        return "/ui/"
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return "/ui/"
+    if parts.scheme or parts.netloc or not parts.path.startswith("/ui/"):
+        return "/ui/"
+    decoded = parts.path
+    for _ in range(5):
+        step = unquote(decoded)
+        if step == decoded:
+            break
+        decoded = step
+    else:
+        return "/ui/"
+    if "\\" in decoded or any(seg in (".", "..") for seg in decoded.split("/")):
+        return "/ui/"
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in decoded):
+        return "/ui/"
+    return parts.path + (f"?{parts.query}" if parts.query else "")
+
+
+@router.get(
+    "/viewer/_widget",
+    response_class=HTMLResponse,
+    summary="Viewer (read-cursor identity) read-only navbar partial",
+)
+async def viewer_widget(request: Request, session: SessionDep) -> HTMLResponse:
+    # Loaded by hx-get from pages that move no cursor; HTMX names the page
+    # it was loaded into, which is where the switch page returns to.
+    # HTMX sends the page URL absolute; only its path and query are kept.
+    try:
+        current = urlsplit(request.headers.get("HX-Current-URL", ""))
+        next_url = _safe_next(current.path + (f"?{current.query}" if current.query else ""))
+    except ValueError:
+        next_url = "/ui/"
+    names = await _registry_names(session)
+    return _render(
+        request,
+        "partials/viewer_widget.html",
+        _viewer_ctx(request, names, next_url=next_url),
+    )
+
+
+@router.get(
+    "/viewer",
+    response_class=HTMLResponse,
+    summary="Viewer (read-cursor identity) switch page",
+)
+async def viewer_page(
+    request: Request,
+    session: SessionDep,
+    next: Annotated[str, Query()] = "/ui/",  # noqa: A002 -- the query name
+) -> HTMLResponse:
+    """The only place the viewer is switched; it holds no draft to lose.
+
+    Pinned by ``tests/integration/test_ui_identity.py::test_viewer_page_switches_from_a_page_without_drafts``.
+    """
+    target = _safe_next(next)
+    names = await _registry_names(session)
+    ctx = _base_ctx(None, "viewer")
+    ctx.update(_viewer_ctx(request, names, next_url=target))
+    ctx["viewer_inline"] = True
+    return _render(request, "viewer_settings.html", ctx)
+
+
+@router.post(
+    "/viewer",
+    response_class=HTMLResponse,
+    response_model=None,
+    summary="Set the viewer identity cookie (registered names only)",
+)
+async def viewer_set(
+    request: Request,
+    session: SessionDep,
+    identity_name: Annotated[str, Form()] = "",
+    next: Annotated[str, Form()] = "/ui/",  # noqa: A002 -- the form field name
+) -> HTMLResponse | RedirectResponse:
+    """Set or clear the cookie and send the browser back to the page.
+
+    One registry read decides membership. An unregistered name is refused
+    with a 422 page and leaves the cookie as it was. Pinned by
+    ``tests/integration/test_ui_identity.py::test_set_viewer_refuses_unregistered_name``.
+    """
+    target = _safe_next(next)
+    names = await _registry_names(session)
+    if identity_name and identity_name not in names:
+        ctx = _base_ctx(None, "viewer")
+        ctx.update(_viewer_ctx(request, names, next_url=target))
+        ctx.update({"viewer_refused": identity_name, "viewer_back": target})
+        ctx["viewer_inline"] = True
+        return _render(request, "viewer_refused.html", ctx, status_code=422)
+    response = RedirectResponse(target, status_code=303)
+    if identity_name:
+        response.set_cookie(
+            VIEWER_COOKIE,
+            identity_name,
+            max_age=VIEWER_COOKIE_MAX_AGE,
+            path="/",
+            httponly=True,
+            samesite="lax",
+        )
+    else:
+        response.delete_cookie(VIEWER_COOKIE, path="/", httponly=True, samesite="lax")
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -305,6 +501,8 @@ async def threads_page(
     limit: Annotated[int, Query(ge=1, le=1000)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> HTMLResponse:
+    # Titles only: counted, never a cursor (D-3).
+    await _note_ui_read(request, session, "list_threads")
     parsed_status = _parse_status_filter(status)
     result = await api_list_threads(
         project=project,
@@ -345,6 +543,7 @@ async def threads_fragment(
     limit: Annotated[int, Query(ge=1, le=1000)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> HTMLResponse:
+    await _note_ui_read(request, session, "list_threads")
     result = await api_list_threads(
         project=project,
         session=session,
@@ -373,6 +572,7 @@ async def thread_detail_page(
     mode: Annotated[Literal["full", "summary"], Query()] = "full",
     digest: Annotated[bool, Query()] = False,
 ) -> HTMLResponse:
+    viewer = await _note_ui_read(request, session, "get_thread")
     ctx = _base_ctx(project, "threads")
     ctx.update(
         {
@@ -382,6 +582,20 @@ async def thread_detail_page(
             "can_generate_digest": _via_magickit(request),
         }
     )
+    # Rendered inline rather than loaded afterwards, and from the viewer
+    # this read resolved (not a second look at the cookie), so the page
+    # shows the one its read used. ``shown_viewer`` goes back with every
+    # poll of this page.
+    next_url = _safe_next(
+        request.url.path + (f"?{request.url.query}" if request.url.query else "")
+    )
+    ctx.update(
+        _viewer_ctx(
+            request, await _registry_names(session), selected=viewer or "", next_url=next_url
+        )
+    )
+    ctx["viewer_inline"] = True
+    ctx["shown_viewer"] = viewer or ""
 
     try:
         view = await api_get_thread(
@@ -390,6 +604,7 @@ async def thread_detail_page(
             session=session,
             mode=mode,
             include_digest=digest,
+            identity_name=viewer,
         )
     except ChatroomNotFoundError as e:
         ctx.update(
@@ -418,7 +633,20 @@ async def thread_messages_fragment(
     session: SessionDep,
     mode: Annotated[Literal["full", "summary"], Query()] = "full",
     digest: Annotated[bool, Query()] = False,
+    # The viewer the page was rendered for, fixed in its hx-vals at render
+    # time -- not the live select, which may hold a choice still being posted.
+    shown_viewer: Annotated[str, Query(max_length=200)] = "",
 ) -> HTMLResponse:
+    # The 7-second poll returns bodies to an open page, so it reads like
+    # the page does (D-3) -- but only as the viewer that page was rendered
+    # for. If the cookie now resolves to someone else (another tab switched
+    # or cleared it), this poll moves no cursor and shows a banner asking
+    # the reader to reload; it does not reload by itself, so an unsent post
+    # in the form is not thrown away. Pinned by
+    # ``tests/integration/test_ui_identity.py::
+    # test_poll_moves_no_cursor_and_prompts_when_the_page_was_drawn_for_another_viewer``.
+    viewer = await _note_ui_read(request, session, "get_thread")
+    stale = shown_viewer != (viewer or "")
     try:
         view = await api_get_thread(
             project=project,
@@ -426,15 +654,14 @@ async def thread_messages_fragment(
             session=session,
             mode=mode,
             include_digest=digest,
+            identity_name=None if stale else viewer,
         )
     except ChatroomNotFoundError as e:
         return _flash_response(request, e, status_code=404)
 
-    return _render(
-        request,
-        "partials/message_list.html",
-        _messages_ctx(project, thread_id, view, mode=mode, digest=digest),
-    )
+    ctx = _messages_ctx(project, thread_id, view, mode=mode, digest=digest)
+    ctx["viewer_stale"] = stale
+    return _render(request, "partials/message_list.html", ctx)
 
 
 # ---------------------------------------------------------------------------
@@ -480,6 +707,7 @@ async def events_page(
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> HTMLResponse:
+    await _note_ui_read(request, session, "events")
     parsed_action = _parse_action(action)
     result = await api_list_events(
         project=project,
@@ -523,6 +751,7 @@ async def events_fragment(
     limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> HTMLResponse:
+    await _note_ui_read(request, session, "events")
     result = await api_list_events(
         project=project,
         session=session,
@@ -693,12 +922,16 @@ async def threads_open(
     session: SessionDep,
     thread_id: Annotated[str, Form()],
     title: Annotated[str, Form()],
-    owner: Annotated[str, Form()],
     propose_content: Annotated[str, Form()],
+    # Optional at the form layer so a missing owner reaches the count below
+    # and is then refused by OpenThreadRequest (min_length=1) as a flash.
+    owner: Annotated[str, Form()] = "",
     tags: Annotated[str, Form()] = "",
     commit_ref: Annotated[str, Form()] = "",
     role: Annotated[str, Form()] = "",
 ) -> HTMLResponse:
+    # Counted first, like the API counts before it may refuse.
+    await note_identity(session, route="ui:open_thread", identity=owner)
     if (refused := await _principal_field_flash(request)) is not None:
         return refused
     supplied = _gated_claims(role=role)
@@ -742,8 +975,10 @@ async def messages_post(
     thread_id: ThreadIdPath,
     session: SessionDep,
     type: Annotated[str, Form()],
-    author: Annotated[str, Form()],
     content: Annotated[str, Form()],
+    # Optional at the form layer so a missing author is counted, then
+    # refused by PostMessageRequest (min_length=1) as a flash.
+    author: Annotated[str, Form()] = "",
     reply_to: Annotated[str, Form()] = "",
     references_threads: Annotated[str, Form()] = "",
     related_tasks: Annotated[str, Form()] = "",
@@ -754,6 +989,7 @@ async def messages_post(
     owner_override_reason: Annotated[str, Form()] = "",
     naysayer_override_reason: Annotated[str, Form()] = "",
 ) -> HTMLResponse:
+    await note_identity(session, route="ui:post_message", identity=author)
     if (refused := await _principal_field_flash(request)) is not None:
         return refused
     supplied = _gated_claims(
@@ -808,8 +1044,10 @@ async def threads_close(
     project: ProjectPath,
     thread_id: ThreadIdPath,
     session: SessionDep,
-    author: Annotated[str, Form()],
     summary_content: Annotated[str, Form()],
+    # Optional at the form layer so a missing author is counted, then
+    # refused by CloseThreadRequest (min_length=1) as a flash.
+    author: Annotated[str, Form()] = "",
     affects_threads: Annotated[str, Form()] = "",
     related_tasks: Annotated[str, Form()] = "",
     tags: Annotated[str, Form()] = "",
@@ -818,6 +1056,7 @@ async def threads_close(
     owner_override_reason: Annotated[str, Form()] = "",
     naysayer_override_reason: Annotated[str, Form()] = "",
 ) -> HTMLResponse:
+    await note_identity(session, route="ui:close_thread", identity=author)
     if (refused := await _principal_field_flash(request)) is not None:
         return refused
     supplied = _gated_claims(

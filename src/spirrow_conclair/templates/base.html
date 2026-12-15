@@ -32,6 +32,11 @@
             {% endif %}
         </div>
         <div class="nav-user">
+            {% if viewer_inline %}
+            {% include "partials/viewer_widget.html" %}
+            {% else %}
+            <div id="viewer-widget" hx-get="/ui/viewer/_widget" hx-trigger="load" hx-swap="outerHTML"></div>
+            {% endif %}
             <label class="author-label">author:</label>
             <input id="author-input" type="text" placeholder="your handle" autocomplete="off">
         </div>
