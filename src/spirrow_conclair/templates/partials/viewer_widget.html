@@ -2,19 +2,24 @@
     Not the author of posts -- that is the separate author field.
     Unsigned cookie, self-declared (msg-061 D-5).
     A plain form post and redirect, not HTMX: the page is re-rendered for
-    the chosen viewer, so no in-flight response can redraw it afterwards. -#}
+    the chosen viewer, so no in-flight response can redraw it afterwards.
+    Submitted by its button only (not on change). -#}
 <form id="viewer-widget" class="viewer-widget" method="post" action="/ui/viewer"
-      title="既読の記録だけに使います。投稿の author には使いません。">
+      title="既読の記録だけに使います。投稿の author には使いません。"
+      onsubmit="for (const t of document.querySelectorAll('textarea')) { if (t.value.trim()) return confirm('未送信の入力があります。閲覧者を切り替えるとページを読み込み直し、入力は失われます。続けますか？'); } return true;">
     <label class="author-label" for="viewer-select">閲覧者（既読用）:</label>
     {% if viewer_names %}
     <input type="hidden" name="next" value="{{ viewer_next }}">
-    <select id="viewer-select" name="identity_name" onchange="this.form.submit()">
+    <select id="viewer-select" name="identity_name">
         <option value="" {% if not viewer %}selected{% endif %}>（未選択）</option>
         {% for name in viewer_names %}
         <option value="{{ name }}" {% if name == viewer %}selected{% endif %}>{{ name }}</option>
         {% endfor %}
     </select>
-    <noscript><button type="submit" class="btn btn-sm">set</button></noscript>
+    {#- An explicit button, not onchange: picking a name navigates only
+        when the reader asks, and the form's onsubmit asks before an unsent
+        post would be lost. -#}
+    <button type="submit" class="btn btn-sm">切替</button>
     {% else %}
     <span class="viewer-unsynced">未同期</span>
     {% endif %}

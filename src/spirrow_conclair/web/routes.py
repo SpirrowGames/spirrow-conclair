@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from fastapi import APIRouter, Form, Path, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -220,11 +220,34 @@ def _viewer_ctx(
 
 
 def _safe_next(value: str | None) -> str:
-    """A same-site ``/ui/`` path to return to, else ``/ui/`` (no open redirect)."""
+    """A same-site ``/ui/`` path to return to, else ``/ui/`` (no open redirect).
+
+    The ``/ui/`` prefix is judged on the path a browser would resolve: a
+    dot segment (``.``/``..``, also percent-encoded, at any decoding depth)
+    or a backslash (which browsers read as ``/``) is refused, and so is a
+    value ``urlsplit`` cannot parse. Pinned by
+    ``tests/integration/test_ui_identity.py::test_set_viewer_returns_only_to_a_ui_path``
+    and ``::test_malformed_return_url_falls_back_to_ui``.
+    """
     if not value:
         return "/ui/"
-    parts = urlsplit(value)
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return "/ui/"
     if parts.scheme or parts.netloc or not parts.path.startswith("/ui/"):
+        return "/ui/"
+    decoded = parts.path
+    for _ in range(5):
+        step = unquote(decoded)
+        if step == decoded:
+            break
+        decoded = step
+    else:
+        return "/ui/"
+    if "\\" in decoded or any(seg in (".", "..") for seg in decoded.split("/")):
+        return "/ui/"
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in decoded):
         return "/ui/"
     return parts.path + (f"?{parts.query}" if parts.query else "")
 
@@ -238,8 +261,11 @@ async def viewer_widget(request: Request, session: SessionDep) -> HTMLResponse:
     # Loaded by hx-get from pages that move no cursor; HTMX names the page
     # it was loaded into, which is where the form returns to.
     # HTMX sends the page URL absolute; only its path and query are kept.
-    current = urlsplit(request.headers.get("HX-Current-URL", ""))
-    next_url = _safe_next(current.path + (f"?{current.query}" if current.query else ""))
+    try:
+        current = urlsplit(request.headers.get("HX-Current-URL", ""))
+        next_url = _safe_next(current.path + (f"?{current.query}" if current.query else ""))
+    except ValueError:
+        next_url = "/ui/"
     names = await _registry_names(session)
     return _render(
         request,
@@ -588,10 +614,11 @@ async def thread_messages_fragment(
     # The 7-second poll returns bodies to an open page, so it reads like
     # the page does (D-3) -- but only as the viewer that page was rendered
     # for. If the cookie now resolves to someone else (another tab switched
-    # or cleared it), this poll moves no cursor and tells HTMX to reload the
-    # page, which re-renders it for the cookie's viewer. Pinned by
+    # or cleared it), this poll moves no cursor and shows a banner asking
+    # the reader to reload; it does not reload by itself, so an unsent post
+    # in the form is not thrown away. Pinned by
     # ``tests/integration/test_ui_identity.py::
-    # test_poll_moves_no_cursor_and_reloads_when_the_page_was_drawn_for_another_viewer``.
+    # test_poll_moves_no_cursor_and_prompts_when_the_page_was_drawn_for_another_viewer``.
     viewer = await _note_ui_read(request, session, "get_thread")
     stale = shown_viewer != (viewer or "")
     try:
@@ -606,12 +633,9 @@ async def thread_messages_fragment(
     except ChatroomNotFoundError as e:
         return _flash_response(request, e, status_code=404)
 
-    return _render(
-        request,
-        "partials/message_list.html",
-        _messages_ctx(project, thread_id, view, mode=mode, digest=digest),
-        headers={"HX-Refresh": "true"} if stale else None,
-    )
+    ctx = _messages_ctx(project, thread_id, view, mode=mode, digest=digest)
+    ctx["viewer_stale"] = stale
+    return _render(request, "partials/message_list.html", ctx)
 
 
 # ---------------------------------------------------------------------------

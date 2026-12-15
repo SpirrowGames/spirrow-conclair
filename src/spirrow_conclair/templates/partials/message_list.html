@@ -1,3 +1,13 @@
+{% if viewer_stale %}
+{#- The cookie's viewer changed in another tab after this page was drawn.
+    The poll moved no cursor; the page is not reloaded automatically so an
+    unsent post in the form below survives. -#}
+<div class="alert alert-error viewer-stale" role="status">
+    閲覧者（既読用）が別のタブで変更されました。このページは既読を進めていません。
+    <a href="/ui/projects/{{ project }}/threads/{{ thread_id }}?mode={{ mode }}{% if digest %}&amp;digest=1{% endif %}">再読み込み</a>
+    すると現在の閲覧者で表示します（未送信の入力は失われます）。
+</div>
+{% endif %}
 {% if digest_view %}
     {% include "partials/digest_panel.html" %}
 {% else %}

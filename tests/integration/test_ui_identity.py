@@ -256,11 +256,12 @@ async def test_registered_viewer_read_advances_to_the_last_returned_msg(
 
 # --- a browser-wide cookie vs the viewer a page was drawn for ------------
 #
-# PR #47 gate rounds 1-2. The viewer changes by a form post + redirect, and
-# a page drawn for another viewer is reloaded rather than patched, so the
-# server contract below is all the browser has to follow: a fixed
-# shown_viewer in the poll, an HX-Refresh header on a mismatch, a 303 on a
-# change. No asynchronous response redraws the widget.
+# PR #47 gate rounds 1-3. The viewer changes by a form post + redirect, and
+# a page drawn for another viewer is neither patched nor reloaded by itself:
+# its poll moves no cursor and shows a reload banner, so an unsent post in
+# the form survives. The server contract below is all the browser has to
+# follow: a fixed shown_viewer in the poll, a banner (never HX-Refresh) on a
+# mismatch, a 303 on a change. No asynchronous response redraws the widget.
 
 POLL = f"/ui/projects/{P}/threads/T-1/_messages"
 
@@ -279,6 +280,11 @@ async def test_detail_page_renders_the_viewer_it_read_as_and_fixes_it_in_the_pol
     # The select is not an HTMX trigger and the poll does not read it.
     assert "hx-include" not in r.text
     assert 'hx-post="/ui/viewer"' not in r.text
+    # Picking a name does not navigate by itself (round 3): the form posts
+    # only from its button, and asks first when a textarea holds input.
+    assert "onchange" not in r.text
+    assert '<button type="submit" class="btn btn-sm">切替</button>' in r.text
+    assert "onsubmit=" in r.text and "confirm(" in r.text
 
 
 async def test_detail_page_with_unregistered_cookie_is_drawn_for_nobody(
@@ -297,18 +303,24 @@ async def test_detail_page_with_unregistered_cookie_is_drawn_for_nobody(
     [("Heisenberg", "Bohr"), (None, "Bohr"), ("Bohr", "")],
     ids=["switched_elsewhere", "cleared_elsewhere", "set_elsewhere"],
 )
-async def test_poll_moves_no_cursor_and_reloads_when_the_page_was_drawn_for_another_viewer(
+async def test_poll_moves_no_cursor_and_prompts_when_the_page_was_drawn_for_another_viewer(
     client: AsyncClient, session_factory: SF, cookie: str | None, shown: str
 ) -> None:
     """Another tab changed the browser-wide cookie: this page's poll moves
-    nobody's cursor and asks HTMX to reload the page."""
+    nobody's cursor and shows a reload banner. It does not reload the page
+    by itself (no HX-Refresh), so an unsent post is not thrown away."""
     await _register(client, "Bohr", "Heisenberg")
     await _open(client)
     await _post(client)
 
     r = await _get_r(client, POLL, cookie, shown_viewer=shown)
     assert r.status_code == 200, r.text
-    assert r.headers.get("hx-refresh") == "true"
+    assert "hx-refresh" not in r.headers
+    assert "hx-redirect" not in r.headers
+    assert "viewer-stale" in r.text
+    assert '<a href="/ui/projects/p/threads/T-1?mode=full">再読み込み</a>' in r.text
+    # The messages are still returned to the page.
+    assert "msg-002" in r.text
     assert await _cursor_rows(session_factory) == 0
 
 
@@ -327,6 +339,7 @@ async def test_reloaded_page_then_polls_as_the_new_viewer(
     r = await _get_r(client, POLL, "Heisenberg", shown_viewer="Heisenberg")
     assert r.status_code == 200, r.text
     assert "hx-refresh" not in r.headers
+    assert "viewer-stale" not in r.text
     assert await _cursor(session_factory, "Heisenberg") == "msg-003"
     assert await _cursor(session_factory, "Bohr") is None
 
@@ -341,6 +354,7 @@ async def test_poll_with_an_unregistered_cookie_on_a_page_for_nobody_does_not_re
     r = await _get_r(client, POLL, "Ghost", shown_viewer="")
     assert r.status_code == 200, r.text
     assert "hx-refresh" not in r.headers
+    assert "viewer-stale" not in r.text
     assert await _cursor_rows(session_factory) == 0
 
 
@@ -403,15 +417,54 @@ async def test_set_viewer_sets_the_cookie_and_returns_to_the_page(client: AsyncC
 
 @pytest.mark.parametrize(
     "next_value",
-    ["https://evil.example/ui/x", "//evil.example/ui/x", "/v1/projects", "", "javascript:x"],
+    [
+        "https://evil.example/ui/x",
+        "//evil.example/ui/x",
+        "/v1/projects",
+        "",
+        "javascript:x",
+        # Round 3: prefixes that a browser resolves outside /ui/.
+        "/ui/../v1/projects",
+        "/ui/./../v1/projects",
+        "/ui/%2e%2e/v1/projects",
+        "/ui/%2E%2E/v1/projects",
+        "/ui/.%2e/v1/projects",
+        "/ui/%252e%252e/v1/projects",
+        "/ui/..\\v1/projects",
+        "/ui/%5c../v1/projects",
+        # Round 3: values urlsplit cannot parse.
+        "http://[invalid",
+        "//[invalid/ui/x",
+    ],
 )
 async def test_set_viewer_returns_only_to_a_ui_path(
     client: AsyncClient, next_value: str
 ) -> None:
+    """Both destinations derived from ``next`` -- the 303 and the refusal
+    page's back link -- are ``/ui/`` when ``next`` is not a plain /ui/ path."""
     await _register(client, "Bohr")
     r = await client.post("/ui/viewer", data={"identity_name": "Bohr", "next": next_value})
     assert r.status_code == 303, r.text
     assert r.headers["location"] == "/ui/"
+    refused = await client.post("/ui/viewer", data={"identity_name": "Ghost", "next": next_value})
+    assert refused.status_code == 422, refused.text
+    assert '<a href="/ui/">元のページに戻る</a>' in refused.text
+    assert 'name="next" value="/ui/"' in refused.text
+
+
+@pytest.mark.parametrize(
+    "current_url",
+    ["http://[invalid", "http://localhost/ui/../v1/projects", "http://localhost/ui/%2e%2e/v1"],
+)
+async def test_malformed_return_url_falls_back_to_ui(
+    client: AsyncClient, current_url: str
+) -> None:
+    """HX-Current-URL that cannot be parsed, or that resolves outside /ui/,
+    gives the widget a ``next`` of ``/ui/`` instead of an error."""
+    await _register(client, "Bohr")
+    r = await client.get("/ui/viewer/_widget", headers={"HX-Current-URL": current_url})
+    assert r.status_code == 200, r.text
+    assert 'name="next" value="/ui/"' in r.text
 
 
 async def test_set_viewer_refuses_unregistered_name(client: AsyncClient) -> None:
