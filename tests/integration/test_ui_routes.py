@@ -429,3 +429,59 @@ async def test_thread_detail_post_form_present_when_active(
     assert "post message" in body.lower()
     assert 'hx-post="/ui/projects/' in body
     assert "close thread (owner only)" in body.lower()
+
+
+_EMBODIMENT_OPTIONS = ("web_ai_chat", "terminal_coding_agent", "duet_app", "unknown")
+
+
+def _embodiment_select_of_form(body: str, hx_post_suffix: str) -> str:
+    """Return the ``<select name="embodiment">`` block of the one form whose
+    start tag carries an ``hx-post`` ending in *hx_post_suffix*.
+
+    Each ``<form`` chunk is cut at its first ``</form>`` so a select that sits
+    after the form's end tag is not credited to that form (T-conclair-
+    embodiment-duet-app msg-151 Obj-2-2). Any missing anchor fails the test.
+    """
+    matches = []
+    for chunk in body.split("<form")[1:]:
+        start_tag = chunk.split(">", 1)[0]
+        hx_post = start_tag.split('hx-post="', 1)
+        if len(hx_post) != 2:
+            continue
+        if hx_post[1].split('"', 1)[0].endswith(hx_post_suffix):
+            matches.append(chunk)
+    assert len(matches) == 1, f"expected exactly one form posting to *{hx_post_suffix}"
+    chunk = matches[0]
+    assert "</form>" in chunk, f"form posting to *{hx_post_suffix} has no </form>"
+    form = chunk.split("</form>", 1)[0]
+    assert '<select name="embodiment">' in form
+    after_open = form.split('<select name="embodiment">', 1)[1]
+    assert "</select>" in after_open
+    return after_open.split("</select>", 1)[0]
+
+
+@pytest.mark.asyncio
+async def test_thread_detail_embodiment_select_offers_duet_app_in_each_form(
+    client: AsyncClient,
+) -> None:
+    """T-conclair-embodiment-duet-app (R-2b): both the post form and the close
+    form offer ``duet_app`` in their own embodiment select, exactly once each,
+    and the three pre-existing choices are still offered once each."""
+    await client.post(
+        f"/v1/projects/{PROJECT}/threads",
+        json={
+            "thread_id": "T-FORM-DUET",
+            "title": "duet",
+            "owner": "tester",
+            "propose_content": "kickoff",
+        },
+    )
+
+    resp = await client.get(f"/ui/projects/{PROJECT}/threads/T-FORM-DUET")
+    assert resp.status_code == 200
+    body = resp.text
+
+    for suffix in ("/threads/T-FORM-DUET/messages", "/threads/T-FORM-DUET/close"):
+        select = _embodiment_select_of_form(body, suffix)
+        for value in _EMBODIMENT_OPTIONS:
+            assert select.count(f'<option value="{value}">') == 1, (suffix, value)
