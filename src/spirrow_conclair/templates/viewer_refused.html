@@ -5,6 +5,9 @@
     <div class="alert alert-error">
         <strong>'{{ viewer_refused }}'</strong> は registry にありません。閲覧者は変更していません。
     </div>
+    {% if viewer_names %}
+    {% include "partials/viewer_form.html" %}
+    {% endif %}
     <p><a href="{{ viewer_back }}">元のページに戻る</a></p>
 </section>
 {% endblock %}

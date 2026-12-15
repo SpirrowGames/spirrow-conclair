@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}閲覧者（既読用）— Conclair{% endblock %}
+{% block content %}
+<section class="card">
+    <h2>閲覧者（既読用）</h2>
+    <p class="muted">既読の記録だけに使います。投稿の author には使いません。</p>
+    {% if viewer_names %}
+    {% include "partials/viewer_form.html" %}
+    {% else %}
+    <p class="viewer-unsynced">未同期: identity registry がまだ同期されていません。</p>
+    {% endif %}
+    <p><a href="{{ viewer_next }}">元のページに戻る</a></p>
+</section>
+{% endblock %}

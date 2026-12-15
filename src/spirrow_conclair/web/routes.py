@@ -169,7 +169,10 @@ def _flash_response(
 # The cookie is self-declared and unsigned (D-5): it records whose cursor a
 # read moves, and grants nothing.
 #
-# The viewer is changed by an ordinary form post and a redirect: the whole
+# The viewer is changed on its own page (GET /ui/viewer), not from the
+# navbar: the navbar sits on pages that hold unsent drafts and only shows the
+# viewer in force (PR #47 gate round 5). The change itself is an ordinary
+# form post and a redirect: the whole
 # page is re-rendered for the new viewer, so what a tab shows never depends
 # on the order in which asynchronous responses arrive (PR #47 gate rounds 1-2).
 # A tab drawn for another viewer than the cookie now names -- the cookie is
@@ -256,11 +259,11 @@ def _safe_next(value: str | None) -> str:
 @router.get(
     "/viewer/_widget",
     response_class=HTMLResponse,
-    summary="Viewer (read-cursor identity) selector partial",
+    summary="Viewer (read-cursor identity) read-only navbar partial",
 )
 async def viewer_widget(request: Request, session: SessionDep) -> HTMLResponse:
     # Loaded by hx-get from pages that move no cursor; HTMX names the page
-    # it was loaded into, which is where the form returns to.
+    # it was loaded into, which is where the switch page returns to.
     # HTMX sends the page URL absolute; only its path and query are kept.
     try:
         current = urlsplit(request.headers.get("HX-Current-URL", ""))
@@ -273,6 +276,28 @@ async def viewer_widget(request: Request, session: SessionDep) -> HTMLResponse:
         "partials/viewer_widget.html",
         _viewer_ctx(request, names, next_url=next_url),
     )
+
+
+@router.get(
+    "/viewer",
+    response_class=HTMLResponse,
+    summary="Viewer (read-cursor identity) switch page",
+)
+async def viewer_page(
+    request: Request,
+    session: SessionDep,
+    next: Annotated[str, Query()] = "/ui/",  # noqa: A002 -- the query name
+) -> HTMLResponse:
+    """The only place the viewer is switched; it holds no draft to lose.
+
+    Pinned by ``tests/integration/test_ui_identity.py::test_viewer_page_switches_from_a_page_without_drafts``.
+    """
+    target = _safe_next(next)
+    names = await _registry_names(session)
+    ctx = _base_ctx(None, "viewer")
+    ctx.update(_viewer_ctx(request, names, next_url=target))
+    ctx["viewer_inline"] = True
+    return _render(request, "viewer_settings.html", ctx)
 
 
 @router.post(

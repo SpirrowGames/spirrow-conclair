@@ -1,32 +1,17 @@
 {#- 閲覧者（既読用）: whose read cursor this browser's reads move.
     Not the author of posts -- that is the separate author field.
     Unsigned cookie, self-declared (msg-061 D-5).
-    A plain form post and redirect, not HTMX: the page is re-rendered for
-    the chosen viewer, so no in-flight response can redraw it afterwards.
-    Submitted by its button only (not on change). -#}
-<form id="viewer-widget" class="viewer-widget" method="post" action="/ui/viewer"
-      title="既読の記録だけに使います。投稿の author には使いません。"
-      data-active="{{ viewer }}"
-      onsubmit="const dirty = [...document.querySelectorAll('textarea')].some(t => t.value.trim()); if (dirty &amp;&amp; !confirm('未送信の入力があります。閲覧者を切り替えるとページを読み込み直し、入力は失われます。続けますか？')) { this.elements.identity_name.value = this.dataset.active; return false; } return true;">
-    {#- The viewer in force is shown as text, apart from the select: the
-        select only holds a choice until 切替 posts it, and a cancelled
-        switch puts the select back to the viewer in force (data-active). -#}
+    Read-only here: this navbar sits on pages that hold unsent drafts, so
+    it only shows the viewer in force and links to the switch page
+    (GET /ui/viewer, partials/viewer_form.html), which holds no draft
+    (PR #47 gate round 5). No script runs on a switch. -#}
+<div id="viewer-widget" class="viewer-widget"
+     title="既読の記録だけに使います。投稿の author には使いません。">
     <span class="author-label">閲覧者（既読用）:</span>
-    <strong class="viewer-active">{% if viewer %}{{ viewer }}{% else %}（未選択）{% endif %}</strong>
     {% if viewer_names %}
-    <input type="hidden" name="next" value="{{ viewer_next }}">
-    <label class="author-label" for="viewer-select">切替先:</label>
-    <select id="viewer-select" name="identity_name">
-        <option value="" {% if not viewer %}selected{% endif %}>（未選択）</option>
-        {% for name in viewer_names %}
-        <option value="{{ name }}" {% if name == viewer %}selected{% endif %}>{{ name }}</option>
-        {% endfor %}
-    </select>
-    {#- An explicit button, not onchange: picking a name navigates only
-        when the reader asks, and the form's onsubmit asks before an unsent
-        post would be lost. -#}
-    <button type="submit" class="btn btn-sm">切替</button>
+    <strong class="viewer-active">{% if viewer %}{{ viewer }}{% else %}（未選択）{% endif %}</strong>
+    <a class="btn btn-sm btn-ghost viewer-change" href="/ui/viewer?next={{ viewer_next | urlencode }}">変更</a>
     {% else %}
     <span class="viewer-unsynced">未同期</span>
     {% endif %}
-</form>
+</div>

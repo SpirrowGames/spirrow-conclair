@@ -273,23 +273,18 @@ async def test_detail_page_renders_the_viewer_it_read_as_and_fixes_it_in_the_pol
     await _open(client)
     r = await _get_r(client, f"/ui/projects/{P}/threads/T-1", "Bohr")
     assert r.status_code == 200, r.text
-    assert '<option value="Bohr" selected>' in r.text
     assert 'hx-get="/ui/viewer/_widget"' not in r.text
     assert "hx-vals='{\"shown_viewer\": \"Bohr\"}'" in r.text
-    assert 'name="next" value="/ui/projects/p/threads/T-1"' in r.text
-    # The select is not an HTMX trigger and the poll does not read it.
     assert "hx-include" not in r.text
-    assert 'hx-post="/ui/viewer"' not in r.text
-    # Picking a name does not navigate by itself (round 3): the form posts
-    # only from its button, and asks first when a textarea holds input.
-    assert "onchange" not in r.text
-    assert '<button type="submit" class="btn btn-sm">切替</button>' in r.text
-    assert "onsubmit=" in r.text and "confirm(" in r.text
-    # Round 4: the viewer in force is shown apart from the select, and a
-    # cancelled switch puts the select back to it.
+    # Round 5: this page holds a draft (the post form), so the viewer is
+    # shown read-only and switched on its own page -- no viewer form, no
+    # select and no switch script here.
     assert '<strong class="viewer-active">Bohr</strong>' in r.text
-    assert 'data-active="Bohr"' in r.text
-    assert "this.elements.identity_name.value = this.dataset.active; return false;" in r.text
+    assert 'href="/ui/viewer?next=/ui/projects/p/threads/T-1">変更</a>' in r.text
+    assert 'action="/ui/viewer"' not in r.text
+    assert 'id="viewer-select"' not in r.text
+    assert "onsubmit" not in r.text
+    assert "<textarea" in r.text  # the draft this protects
 
 
 async def test_detail_page_with_unregistered_cookie_is_drawn_for_nobody(
@@ -300,9 +295,7 @@ async def test_detail_page_with_unregistered_cookie_is_drawn_for_nobody(
     r = await _get_r(client, f"/ui/projects/{P}/threads/T-1", "Ghost")
     assert r.status_code == 200, r.text
     assert "hx-vals='{\"shown_viewer\": \"\"}'" in r.text
-    assert '<option value="" selected>' in r.text
     assert '<strong class="viewer-active">（未選択）</strong>' in r.text
-    assert 'data-active=""' in r.text
 
 
 @pytest.mark.parametrize(
@@ -400,11 +393,52 @@ async def test_widget_lists_registry_names_and_marks_the_cookie(client: AsyncCli
     )
     assert r.status_code == 200, r.text
     assert "閲覧者（既読用）" in r.text
+    assert '<strong class="viewer-active">Bohr</strong>' in r.text
+    assert 'href="/ui/viewer?next=/ui/projects/p/events%3Flimit%3D5">変更</a>' in r.text
+    # Read-only: the navbar carries no switch form (round 5).
+    assert "<select" not in r.text
+    assert "<form" not in r.text
+    assert "未同期" not in r.text
+
+
+async def test_viewer_page_switches_from_a_page_without_drafts(client: AsyncClient) -> None:
+    """The switch page lists the registry, marks the cookie, posts to
+    /ui/viewer with the page to return to, and holds no draft or script."""
+    await _register(client, "Heisenberg", "Bohr")
+    client.cookies.clear()
+    r = await client.get(
+        "/ui/viewer",
+        params={"next": "/ui/projects/p/events?limit=5"},
+        cookies={COOKIE: "Bohr"},
+    )
+    assert r.status_code == 200, r.text
     assert '<option value="Bohr" selected>' in r.text
     assert '<option value="Heisenberg" >' in r.text
     assert 'method="post" action="/ui/viewer"' in r.text
     assert 'name="next" value="/ui/projects/p/events?limit=5"' in r.text
-    assert "未同期" not in r.text
+    assert '<button type="submit" class="btn btn-sm">切替</button>' in r.text
+    assert '<a href="/ui/projects/p/events?limit=5">元のページに戻る</a>' in r.text
+    assert "<textarea" not in r.text
+    assert "onsubmit" not in r.text
+    assert "onchange" not in r.text
+
+
+@pytest.mark.parametrize("next_value", ["https://evil.example/ui/x", "/ui/../v1/projects", "http://[invalid"])
+async def test_viewer_page_returns_only_to_a_ui_path(
+    client: AsyncClient, next_value: str
+) -> None:
+    await _register(client, "Bohr")
+    r = await client.get("/ui/viewer", params={"next": next_value})
+    assert r.status_code == 200, r.text
+    assert 'name="next" value="/ui/"' in r.text
+    assert '<a href="/ui/">元のページに戻る</a>' in r.text
+
+
+async def test_viewer_page_shows_unsynced_while_registry_is_empty(client: AsyncClient) -> None:
+    r = await client.get("/ui/viewer")
+    assert r.status_code == 200, r.text
+    assert "未同期" in r.text
+    assert "<select" not in r.text
 
 
 async def test_set_viewer_sets_the_cookie_and_returns_to_the_page(client: AsyncClient) -> None:
@@ -467,11 +501,11 @@ async def test_malformed_return_url_falls_back_to_ui(
     client: AsyncClient, current_url: str
 ) -> None:
     """HX-Current-URL that cannot be parsed, or that resolves outside /ui/,
-    gives the widget a ``next`` of ``/ui/`` instead of an error."""
+    gives the widget's switch link a ``next`` of ``/ui/`` instead of an error."""
     await _register(client, "Bohr")
     r = await client.get("/ui/viewer/_widget", headers={"HX-Current-URL": current_url})
     assert r.status_code == 200, r.text
-    assert 'name="next" value="/ui/"' in r.text
+    assert 'href="/ui/viewer?next=/ui/">変更</a>' in r.text
 
 
 async def test_set_viewer_refuses_unregistered_name(client: AsyncClient) -> None:
