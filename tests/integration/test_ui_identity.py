@@ -285,6 +285,11 @@ async def test_detail_page_renders_the_viewer_it_read_as_and_fixes_it_in_the_pol
     assert "onchange" not in r.text
     assert '<button type="submit" class="btn btn-sm">切替</button>' in r.text
     assert "onsubmit=" in r.text and "confirm(" in r.text
+    # Round 4: the viewer in force is shown apart from the select, and a
+    # cancelled switch puts the select back to it.
+    assert '<strong class="viewer-active">Bohr</strong>' in r.text
+    assert 'data-active="Bohr"' in r.text
+    assert "this.elements.identity_name.value = this.dataset.active; return false;" in r.text
 
 
 async def test_detail_page_with_unregistered_cookie_is_drawn_for_nobody(
@@ -296,6 +301,8 @@ async def test_detail_page_with_unregistered_cookie_is_drawn_for_nobody(
     assert r.status_code == 200, r.text
     assert "hx-vals='{\"shown_viewer\": \"\"}'" in r.text
     assert '<option value="" selected>' in r.text
+    assert '<strong class="viewer-active">（未選択）</strong>' in r.text
+    assert 'data-active=""' in r.text
 
 
 @pytest.mark.parametrize(

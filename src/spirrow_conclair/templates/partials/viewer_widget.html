@@ -6,10 +6,16 @@
     Submitted by its button only (not on change). -#}
 <form id="viewer-widget" class="viewer-widget" method="post" action="/ui/viewer"
       title="既読の記録だけに使います。投稿の author には使いません。"
-      onsubmit="for (const t of document.querySelectorAll('textarea')) { if (t.value.trim()) return confirm('未送信の入力があります。閲覧者を切り替えるとページを読み込み直し、入力は失われます。続けますか？'); } return true;">
-    <label class="author-label" for="viewer-select">閲覧者（既読用）:</label>
+      data-active="{{ viewer }}"
+      onsubmit="const dirty = [...document.querySelectorAll('textarea')].some(t => t.value.trim()); if (dirty &amp;&amp; !confirm('未送信の入力があります。閲覧者を切り替えるとページを読み込み直し、入力は失われます。続けますか？')) { this.elements.identity_name.value = this.dataset.active; return false; } return true;">
+    {#- The viewer in force is shown as text, apart from the select: the
+        select only holds a choice until 切替 posts it, and a cancelled
+        switch puts the select back to the viewer in force (data-active). -#}
+    <span class="author-label">閲覧者（既読用）:</span>
+    <strong class="viewer-active">{% if viewer %}{{ viewer }}{% else %}（未選択）{% endif %}</strong>
     {% if viewer_names %}
     <input type="hidden" name="next" value="{{ viewer_next }}">
+    <label class="author-label" for="viewer-select">切替先:</label>
     <select id="viewer-select" name="identity_name">
         <option value="" {% if not viewer %}selected{% endif %}>（未選択）</option>
         {% for name in viewer_names %}

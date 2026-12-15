@@ -173,8 +173,9 @@ def _flash_response(
 # page is re-rendered for the new viewer, so what a tab shows never depends
 # on the order in which asynchronous responses arrive (PR #47 gate rounds 1-2).
 # A tab drawn for another viewer than the cookie now names -- the cookie is
-# browser-wide, so another tab may have changed it -- is reloaded by its next
-# message poll, which moves no cursor (see ``thread_messages_fragment``).
+# browser-wide, so another tab may have changed it -- is not reloaded: its
+# next message poll moves no cursor and shows a reload banner, so an unsent
+# post survives (see ``thread_messages_fragment``; PR #47 gate round 3).
 
 VIEWER_COOKIE = "conclair_identity"
 #: A year: the choice is a preference, re-made whenever the reader wants.
