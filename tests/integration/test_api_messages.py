@@ -143,6 +143,28 @@ async def test_embodiment_persists_on_post_message(client: AsyncClient) -> None:
     assert body["msg"]["embodiment"] is None
 
 
+async def test_embodiment_duet_app_round_trips(client: AsyncClient) -> None:
+    """T-conclair-embodiment-duet-app (R-2b): a message posted with
+    ``embodiment="duet_app"`` is stored and read back unchanged. The GET side
+    selects the message by the msg_id the POST returned, so the assertion
+    cannot be satisfied by another message in the thread."""
+    await _open(client, "p", "T-1")
+
+    code, body = await _post(
+        client, "p", "T-1",
+        type="report", author="alice", content="duet",
+        embodiment="duet_app",
+    )
+    assert code == 201
+    assert body["msg"]["embodiment"] == "duet_app"
+    msg_id = body["msg"]["msg_id"]
+
+    r = await client.get("/v1/projects/p/threads/T-1?mode=full")
+    assert r.status_code == 200
+    msgs = {m["msg_id"]: m for m in r.json()["messages"]}
+    assert msgs[msg_id]["embodiment"] == "duet_app"
+
+
 async def test_role_persists_on_post_message(client: AsyncClient) -> None:
     """ADR-2026-05-27-09 / msg-002 §2: role supplied on the body is persisted
     on the resulting msg row and surfaced on the GET /threads/{tid} fetch.
