@@ -97,7 +97,7 @@ async def _clean_tables(
                 "TRUNCATE actor_read_cursors, chatroom_events, thread_digests, "
                 "messages, threads, project_control, project_control_history, "
                 "project_summon_history, agent_sessions, message_idempotency_keys, "
-                "chatroom_identities, identity_warnings "
+                "chatroom_identities, identity_warnings, agent_session_operator_ends "
                 "RESTART IDENTITY CASCADE"
             )
         )

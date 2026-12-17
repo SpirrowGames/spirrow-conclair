@@ -27,6 +27,10 @@ These map onto HTTP status codes in the FastAPI exception handlers
 | ChatroomIdentityNameInvalidError | 422  | registry name outside IDENTIFIER_RE |
 | ChatroomDBError              | 500       | unexpected DB-level failure        |
 | ChatroomRegistryMetaMissingError | 500   | registry meta singleton row absent |
+| ChatroomOperatorEndPermissionError | 403 | operator_end: OperatorEndNotAllowed |
+| ChatroomOperatorEndNotFoundError | 404   | operator_end: operator_end_session_not_found |
+| ChatroomOperatorEndStateError | 409      | operator_end: not_loop             |
+| ChatroomOperatorEndUnprocessableError | 422 | operator_end: evidence / ruling refused |
 
 Not every class above has its own handler: the set registered in
 ``register_error_handlers`` (``api/error_handlers.py``) is authoritative.
@@ -214,6 +218,44 @@ class ChatroomRelayPermissionError(_CodedErrorMixin, ChatroomPermissionError):
     """Relay or principal not allowed (403): ``RelayRoleNotAllowed``,
     ``RelayPrincipalNotAllowed``, ``RelayTargetNotReferenced``,
     ``RelayPrincipalScope``."""
+
+
+class ChatroomOperatorEndPermissionError(_CodedErrorMixin, ChatroomPermissionError):
+    """``session_operator_end`` refused by the server-side authorisation (403).
+
+    ``code`` is always ``OperatorEndNotAllowed``; ``details.reason`` says which
+    check refused: ``peer_uid_unset`` / ``grants_empty`` / ``principal`` /
+    ``host``. T-conclair-session-operator-end-without-claim-token v1 §2
+    (msg-166) as amended by v4 Obj-3-4 (msg-176).
+    """
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__("OperatorEndNotAllowed", message, details={"reason": reason})
+
+
+class ChatroomOperatorEndNotFoundError(_CodedErrorMixin, ChatroomNotFoundError):
+    """``session_operator_end`` found no row to lock (404).
+
+    ``details = {"code": "operator_end_session_not_found", "cc_session_uuid"}``
+    -- an application code, so a deploy-time probe can tell this 404 from an
+    unrouted path's ``{"detail": "Not Found"}`` (v5 Obj-4-1, msg-178).
+    """
+
+    def __init__(self, uuid: str) -> None:
+        super().__init__(
+            "operator_end_session_not_found",
+            "no agent session with this uuid",
+            details={"cc_session_uuid": uuid},
+        )
+
+
+class ChatroomOperatorEndStateError(_CodedErrorMixin, ChatroomStateError):
+    """``session_operator_end`` on a row that is not ``source='loop'`` (409 ``not_loop``)."""
+
+
+class ChatroomOperatorEndUnprocessableError(_CodedErrorMixin, ChatroomUnprocessableError):
+    """``session_operator_end`` evidence or ruling refused (422): ``evidence_missing``,
+    ``evidence_mismatch``, ``ruling_not_found``."""
 
 
 class ChatroomRelayStateError(_CodedErrorMixin, ChatroomStateError):

@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import Depends
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -62,6 +62,25 @@ class Settings(BaseSettings):
     # directory's owner / group are checked at deploy time, not here.
     principal_socket_path: str = ""
 
+    # --- session_operator_end (T-conclair-session-operator-end-without-claim-token) ---
+    #
+    # The one peer uid the principal socket accepts (SO_PEERCRED, checked per
+    # connection before any HTTP is read). One int, not a list: v4 Obj-3-2
+    # (msg-176). Unset (the default) checks no peer -- the open / post /
+    # close / relay routes behave as before (v4 Obj-3-4) -- and operator_end
+    # refuses every call with 403 ``OperatorEndNotAllowed``
+    # (reason ``peer_uid_unset``).
+    principal_peer_uid: int | None = None
+    # principal -> hosts whose ``source='loop'`` rows it may close without the
+    # claim token. JSON in the environment. Empty (the default) refuses every
+    # operator_end call (fail-closed, v1 §2, msg-166). Exact-string matching
+    # only; a ``*`` anywhere, an empty host list, an empty host or a malformed
+    # principal fails Settings validation at startup:
+    # tests/unit/test_operator_end.py::test_grants_refuse_wildcards_and_blanks.
+    # Non-empty grants also require the startup check in
+    # ``principal_app.check_operator_end_startup``.
+    operator_end_grants: dict[str, list[str]] = Field(default_factory=dict)
+
     # --- identity on chatroom calls (T-identity-required-and-auto-read-cursor) ---
     #
     # ``warn`` is the only value this release accepts: a chatroom call whose
@@ -74,6 +93,23 @@ class Settings(BaseSettings):
     # ``warn``: tests/unit/test_identity_registry.py::
     # test_settings_refuse_enforce_until_it_is_implemented.
     identity_enforcement: Literal["warn"] = "warn"
+
+    @field_validator("operator_end_grants")
+    @classmethod
+    def _grants_are_literal(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
+        # Imported here: schemas.uds imports exceptions only, but keeping the
+        # import local keeps config importable without the schema package.
+        from spirrow_conclair.schemas.uds import PRINCIPAL_RE
+
+        for principal, hosts in value.items():
+            if "*" in principal or PRINCIPAL_RE.fullmatch(principal) is None:
+                raise ValueError("operator_end_grants: a principal is malformed or a wildcard")
+            if not hosts:
+                raise ValueError("operator_end_grants: a principal has no host")
+            for host in hosts:
+                if not host or "*" in host or host != host.strip():
+                    raise ValueError("operator_end_grants: a host is blank or a wildcard")
+        return value
 
 
 def get_settings() -> Settings:

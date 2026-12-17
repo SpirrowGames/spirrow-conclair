@@ -2,8 +2,10 @@
 
 T-conclair-relay-principal-surface v1 §2 (msg-027). A separate FastAPI app,
 run as a separate process (``spirrow-conclair-principal``) on a Unix domain
-socket. It carries exactly four write routes -- open / post / close / relay
--- on the same paths as the TCP app, and no read route and no web UI.
+socket. It carries four write routes -- open / post / close / relay -- on the
+same paths as the TCP app, plus ``POST /v1/agent_sessions/{uuid}/operator_end``
+(T-conclair-session-operator-end-without-claim-token, which exists on this
+app only), and no read route and no web UI.
 
 - Every route requires a well-formed ``authenticated_principal``
   (``schemas.uds.check_principal``, 422 ``PrincipalInvalid``) and refuses a
@@ -19,14 +21,26 @@ Startup (``main``) binds the socket itself instead of using uvicorn's
 under ``umask(0o117)`` and chmodded to 0o660, then both the socket mode and
 the parent directory are checked; any failure refuses to start
 (``tests/unit/test_principal_socket.py``).
+
+Peer uid (T-conclair-session-operator-end-without-claim-token v3 Obj-2-1,
+msg-174, ruling A msg-170): with ``Settings.principal_peer_uid`` set, every
+accepted connection's ``SO_PEERCRED`` uid is compared with it and a
+different uid -- or a peer whose credentials cannot be read -- is closed in
+``connection_made``, before any byte of HTTP is parsed
+(``tests/unit/test_principal_socket.py::test_other_peer_uid_is_closed_before_http``).
+Unset, no peer is checked (v4 Obj-3-4) and operator_end refuses every call.
+The socket that is checked at startup is the object uvicorn listens on: it
+is passed through ``Server.run(sockets=[...])``, not re-opened from an fd.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import socket
 import stat
+import struct
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -48,17 +62,22 @@ from spirrow_conclair.schemas import (
     OpenThreadResponse,
     PostMessageResponse,
 )
+from spirrow_conclair.schemas.agent_session import BoardState
+from spirrow_conclair.schemas.operator_end import OperatorEndRequest, OperatorEndResponse
 from spirrow_conclair.schemas.uds import (
     UdsCloseThreadRequest,
     UdsOpenThreadRequest,
     UdsPostMessageRequest,
 )
+from spirrow_conclair.services.agent_session import derive_board_state
 from spirrow_conclair.services.identity import note_identity
+from spirrow_conclair.services.operator_end import authorize_principal, operator_end
 
 logger = logging.getLogger(__name__)
 
 ProjectPath = Annotated[str, PathParam(min_length=1, max_length=200)]
 ThreadIdPath = Annotated[str, PathParam(min_length=1, max_length=200)]
+SessionUuidPath = Annotated[str, PathParam(min_length=1, max_length=200)]
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -136,11 +155,41 @@ async def uds_close_thread(
     )
 
 
+sessions = APIRouter(prefix="/v1/agent_sessions", tags=["principal"])
+
+
+@sessions.post(
+    "/{cc_session_uuid}/operator_end",
+    response_model=OperatorEndResponse,
+    summary="Close a loop session row without its claim token (operator, audited)",
+)
+async def uds_operator_end(
+    request: Request,
+    cc_session_uuid: SessionUuidPath,
+    body: OperatorEndRequest,
+    session: SessionDep,
+) -> OperatorEndResponse:
+    """``services.operator_end`` holds the rules and their order. The relay
+    principal is refused first, as on every non-relay UDS route."""
+    _refuse_relay_principal(request, body.authenticated_principal)
+    hosts = authorize_principal(request.app.state.settings, body.authenticated_principal)
+    async with session.begin():
+        result, row, audit_id = await operator_end(session, cc_session_uuid, body, hosts)
+        response = OperatorEndResponse(
+            result=result,  # type: ignore[arg-type,unused-ignore]
+            cc_session_uuid=row.cc_session_uuid,
+            audit_id=audit_id,
+            board_state=BoardState(**derive_board_state(row)),
+        )
+    return response
+
+
 def create_principal_app(settings: Settings | None = None) -> FastAPI:
-    """The UDS app: four write routes, error handlers, nothing else.
+    """The UDS app: four write routes, operator_end, error handlers, nothing else.
 
     ``tests/unit/test_principal_app_routes.py`` pins the route set of this
-    app and that the TCP app (``main.create_app``) has no relay route.
+    app and that the TCP app (``main.create_app``) has neither the relay
+    route nor operator_end.
     """
     settings = settings or get_settings()
     app = FastAPI(
@@ -155,6 +204,7 @@ def create_principal_app(settings: Settings | None = None) -> FastAPI:
     register_error_handlers(app)
     app.include_router(writes)
     app.include_router(relay_router)
+    app.include_router(sessions)
     return app
 
 
@@ -209,26 +259,169 @@ def bind_principal_socket(path: Path) -> socket.socket:
     return sock
 
 
+# --- peer uid ----------------------------------------------------------------
+
+#: ``struct ucred`` of Linux ``SO_PEERCRED``: pid, uid, gid.
+_UCRED = struct.Struct("3i")
+
+
+def peer_uid(sock: socket.socket) -> int | None:
+    """The connected peer's uid from ``SO_PEERCRED``, or ``None`` when the
+    platform has no ``SO_PEERCRED`` or the read fails (the caller refuses)."""
+    opt = getattr(socket, "SO_PEERCRED", None)
+    if opt is None:
+        return None
+    try:
+        raw = sock.getsockopt(socket.SOL_SOCKET, opt, _UCRED.size)
+        _pid, uid, _gid = _UCRED.unpack(raw)
+    except (OSError, struct.error):
+        return None
+    return int(uid)
+
+
+def peer_checked_protocol(base: type[asyncio.Protocol], allowed_uid: int) -> type[asyncio.Protocol]:
+    """``base`` (uvicorn's HTTP protocol) with a peer uid gate in
+    ``connection_made``: a connection whose peer is not ``allowed_uid``
+    is closed before ``data_received`` can run, so no request is parsed."""
+
+    class PeerCheckedProtocol(base):  # type: ignore[valid-type, misc]
+        def connection_made(self, transport: asyncio.BaseTransport) -> None:
+            super().connection_made(transport)
+            sock = transport.get_extra_info("socket")
+            uid = peer_uid(sock) if sock is not None else None
+            if uid != allowed_uid:
+                logger.warning("principal socket: peer uid %s refused", uid)
+                transport.close()
+
+    PeerCheckedProtocol.__name__ = f"PeerChecked{base.__name__}"
+    return PeerCheckedProtocol
+
+
+def http_protocol_for(settings: Settings) -> type[asyncio.Protocol] | str:
+    """uvicorn's ``http`` setting: ``auto`` unchanged while no peer uid is
+    configured (v4 Obj-3-4), else the peer-checked subclass of the same
+    protocol ``auto`` picks."""
+    if settings.principal_peer_uid is None:
+        return "auto"
+    from uvicorn.protocols.http.auto import AutoHTTPProtocol
+
+    return peer_checked_protocol(AutoHTTPProtocol, settings.principal_peer_uid)
+
+
+# --- operator_end startup check ---------------------------------------------
+
+
+def check_operator_end_startup(
+    settings: Settings,
+    *,
+    self_uid: int,
+    sgadmin_uid: int | None,
+    socket_stat: os.stat_result,
+) -> None:
+    """With non-empty ``operator_end_grants``, refuse to start unless
+    (v3 Obj-2-1 §3 as narrowed by v5 Obj-4-2, msg-178):
+
+    - ``principal_peer_uid`` is set,
+    - it is not 0, the ``sgadmin`` uid, or this process's uid,
+    - the bound socket's owner (``socket_stat``, a stat of the socket the
+      server will listen on) is neither ``sgadmin`` nor root.
+
+    That is all it guarantees: the current sgadmin-owned layout, and the
+    forbidden uids, cannot enable operator_end. Whether the migration is
+    complete (where code / venv / config live and who can write them) is
+    checked at deploy time, not here. Empty grants check nothing.
+    Pinned by tests/unit/test_operator_end_startup.py.
+    """
+    if not settings.operator_end_grants:
+        return
+    peer = settings.principal_peer_uid
+    if peer is None:
+        raise PrincipalSocketError(
+            "operator_end_grants is set but principal_peer_uid is not; refusing to start"
+        )
+    forbidden = {0, self_uid} | ({sgadmin_uid} if sgadmin_uid is not None else set())
+    if peer in forbidden:
+        raise PrincipalSocketError(
+            "principal_peer_uid is root, sgadmin or this process; refusing to start"
+        )
+    owner = socket_stat.st_uid
+    if owner == 0 or (sgadmin_uid is not None and owner == sgadmin_uid):
+        raise PrincipalSocketError(
+            "operator_end_grants is set but the socket is owned by root or sgadmin; "
+            "refusing to start"
+        )
+
+
+#: The shared account whose processes must not reach operator_end (ruling A).
+SGADMIN_USER = "sgadmin"
+
+
+def _uid_of(user: str) -> int | None:
+    try:
+        import pwd
+    except ImportError:  # not POSIX
+        return None
+    try:
+        uid: int = pwd.getpwnam(user).pw_uid  # type: ignore[attr-defined,unused-ignore]
+        return uid
+    except KeyError:
+        return None
+
+
+def prepare_principal_listener(
+    settings: Settings,
+    *,
+    self_uid: int,
+    sgadmin_uid: int | None,
+) -> socket.socket:
+    """Bind the socket and run the operator_end startup check on *that*
+    socket: the stat is of the name the bound object reports
+    (``getsockname()``), the filesystem node clients connect through. An
+    ``fstat`` of the fd would describe the sockfs inode instead. The
+    returned object is the one ``main`` hands to uvicorn."""
+    if not settings.principal_socket_path:
+        raise SystemExit("PRINCIPAL_SOCKET_PATH is not set; refusing to start")
+    sock = bind_principal_socket(Path(settings.principal_socket_path))
+    try:
+        check_operator_end_startup(
+            settings,
+            self_uid=self_uid,
+            sgadmin_uid=sgadmin_uid,
+            socket_stat=os.stat(sock.getsockname()),
+        )
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
 def main() -> None:
     import uvicorn
 
     settings = get_settings()
     logging.basicConfig(level=settings.log_level.upper())
-    if not settings.principal_socket_path:
-        raise SystemExit("PRINCIPAL_SOCKET_PATH is not set; refusing to start")
-    sock = bind_principal_socket(Path(settings.principal_socket_path))
+    sock = prepare_principal_listener(
+        settings,
+        self_uid=os.getuid(),  # type: ignore[attr-defined,unused-ignore]
+        sgadmin_uid=_uid_of(SGADMIN_USER),
+    )
     config = uvicorn.Config(
         create_principal_app(settings),
-        fd=sock.fileno(),
+        http=http_protocol_for(settings),
         log_level=settings.log_level.lower(),
         access_log=False,
     )
-    uvicorn.Server(config).run()
+    uvicorn.Server(config).run(sockets=[sock])
 
 
 __all__ = [
     "create_principal_app",
     "bind_principal_socket",
+    "check_operator_end_startup",
+    "http_protocol_for",
+    "peer_checked_protocol",
+    "peer_uid",
+    "prepare_principal_listener",
     "check_socket_dir",
     "check_socket_mode",
     "main",
