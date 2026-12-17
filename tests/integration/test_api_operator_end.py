@@ -244,6 +244,27 @@ async def test_authorisation_comes_before_the_row_lookup(client: AsyncClient) ->
     assert (status, error_type) == (403, "OperatorEndNotAllowed")
 
 
+async def test_host_authorisation_follows_the_row_read_and_precedes_evidence(
+    seeded: None, db_session: AsyncSession
+) -> None:
+    """A granted principal whose hosts exclude the row's host: the row is read
+    first (no row -> 404, not 403), and the host 403 comes before any evidence
+    check (broken evidence -> 403 ``host``, not 422). PR #49 gate round 2
+    advisory 2."""
+    async with _make_uds(operator_end_grants={OPERATOR: ["host-b"]})() as uds:
+        status, _, details = _err(await _call(uds, uuid="no-such-uuid"))
+        assert (status, details.get("code")) == (404, "operator_end_session_not_found")
+        ev = _evidence()
+        del ev["evidence"]["no_lease"]
+        status, error_type, details = _err(await _call(uds, evidence=ev))
+        assert (status, error_type, details.get("reason")) == (
+            403,
+            "OperatorEndNotAllowed",
+            "host",
+        )
+    await _assert_untouched(db_session)
+
+
 async def test_exported_factory_without_checked_listener_is_refused(
     seeded: None, db_session: AsyncSession
 ) -> None:
@@ -417,21 +438,34 @@ def _req() -> OperatorEndRequest:
     return OperatorEndRequest.model_validate(_body())
 
 
+async def _holder_pid(first: AsyncSession) -> int:
+    """The backend pid of the first writer's open transaction."""
+    pid = await first.scalar(text("SELECT pg_backend_pid()"))
+    assert isinstance(pid, int)
+    return pid
+
+
 async def _blocked(
-    task: asyncio.Task[Any], session_factory: async_sessionmaker[AsyncSession]
+    task: asyncio.Task[Any],
+    session_factory: async_sessionmaker[AsyncSession],
+    holder_pid: int,
 ) -> None:
-    """Wait until Postgres shows the second writer waiting on a lock in its
-    ``SELECT ... FOR UPDATE`` of ``agent_sessions`` -- observed, not inferred
-    from elapsed time (PR #49 gate round 1 item 6). A fresh session per poll:
-    ``pg_stat_activity`` is snapshotted per transaction."""
+    """Wait until Postgres shows a backend waiting on a lock in its
+    ``SELECT ... FOR UPDATE`` of ``agent_sessions`` *and blocked by the first
+    writer's backend* (``holder_pid`` in ``pg_blocking_pids``) -- observed, not
+    inferred from elapsed time (PR #49 gate round 1 item 6), and specific to
+    this test's contention, so an unrelated lock waiter cannot satisfy it
+    (gate round 2 advisory 1). A fresh session per poll: ``pg_stat_activity``
+    is snapshotted per transaction."""
     sql = text(
         "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
-        "AND query ILIKE '%FROM agent_sessions%' AND query ILIKE '%FOR UPDATE%'"
+        "AND query ILIKE '%FROM agent_sessions%' AND query ILIKE '%FOR UPDATE%' "
+        "AND CAST(:holder AS integer) = ANY(pg_blocking_pids(pid))"
     )
     for _ in range(200):
         assert not task.done(), "the second writer finished without waiting on the lock"
         async with session_factory() as probe:
-            if (await probe.scalar(sql) or 0) >= 1:
+            if (await probe.scalar(sql, {"holder": holder_pid}) or 0) >= 1:
                 return
         await asyncio.sleep(0.05)
     raise AssertionError("the second writer never waited on the agent_sessions row lock")
@@ -445,13 +479,14 @@ async def test_put_end_commits_first_then_operator_end_is_already_ended(
 ) -> None:
     async with session_factory() as first:
         async with first.begin():
+            holder = await _holder_pid(first)
             await agent_session_svc.declare(
                 first,
                 UUID,
                 DeclareAgentSessionRequest(**{**LOOP, "kind": "end", "end_reason": "normal"}),
             )
             task = asyncio.create_task(_call(uds))
-            await _blocked(task, session_factory)
+            await _blocked(task, session_factory, holder)
     resp = await task
     assert resp.json()["result"] == "already_ended" and resp.json()["audit_id"] is None
     assert (await _row(db_session)).end_reason == "normal"
@@ -466,6 +501,7 @@ async def test_operator_end_commits_first_then_put_end_is_already_set(
 ) -> None:
     async with session_factory() as first:
         async with first.begin():
+            holder = await _holder_pid(first)
             result, _, _ = await operator_end_svc.operator_end(first, UUID, _req(), [HOST])
             assert result == "ended"
             task = asyncio.create_task(
@@ -474,7 +510,7 @@ async def test_operator_end_commits_first_then_put_end_is_already_set(
                     json={**LOOP, "kind": "end", "end_reason": "normal"},
                 )
             )
-            await _blocked(task, session_factory)
+            await _blocked(task, session_factory, holder)
     resp = await task
     assert resp.status_code == 409
     assert resp.json()["details"] == {"field": "ended_at", "reason": "already_set"}

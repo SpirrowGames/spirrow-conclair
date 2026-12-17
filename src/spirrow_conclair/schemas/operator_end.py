@@ -11,8 +11,13 @@ JSON) is checked by ``services.operator_end.check_evidence`` *after* the
 principal is authorised. The guarantee is narrower than "403 whatever it
 sends": this model is validated before the handler runs, so a body that
 fails it (``evidence`` not an object, a malformed ``ruling`` or
-``claimed_os_user``) is a 422 for any caller. For a schema-valid body, an
-unauthorised caller gets the 403 before any evidence check or DB read.
+``claimed_os_user``) is a 422 for any caller. For a schema-valid body, a
+principal not in the grants gets the 403 before any evidence check or DB
+read. Host authorisation is different: it is checked against the locked row,
+so a granted principal whose hosts exclude the row's host gets its 403 after
+the row is read (still before any evidence check or write). Pinned by
+``tests/integration/test_api_operator_end.py::test_authorisation_comes_before_the_row_lookup``
+and ``::test_host_authorisation_follows_the_row_read_and_precedes_evidence``.
 """
 
 from __future__ import annotations
