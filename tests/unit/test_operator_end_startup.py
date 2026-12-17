@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import Request
 
 from spirrow_conclair import principal_app
 from spirrow_conclair.config import Settings
@@ -295,8 +296,6 @@ def test_other_peer_uid_is_closed_before_http(serve: Any, sock_dir: Path, target
 
 def _probe_app(settings: Settings) -> Any:
     """The principal app plus one route that echoes the verified-peer mark."""
-    from fastapi import Request
-
     app = create_principal_app(settings)
 
     async def probe(request: Request) -> dict[str, Any]:
