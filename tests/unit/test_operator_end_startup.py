@@ -28,6 +28,7 @@ import pytest
 from spirrow_conclair import principal_app
 from spirrow_conclair.config import Settings
 from spirrow_conclair.principal_app import (
+    PEER_VERIFIED_STATE_KEY,
     PrincipalSocketError,
     check_operator_end_startup,
     create_principal_app,
@@ -174,6 +175,8 @@ def test_main_serves_the_very_socket_it_checked(
         assert sockets is not None and len(sockets) == 1
         assert sockets[0] is prepared[0]
         assert config.fd is None and config.uds is None
+        # Set only after the startup check ran on that socket (gate round 1 item 1).
+        assert config.app.state.operator_end_startup_checked is True
     finally:
         prepared[0].close()
 
@@ -188,11 +191,11 @@ def serve(sock_dir: Path) -> Iterator[Any]:
 
     servers: list[tuple[Any, threading.Thread]] = []
 
-    def start(settings: Settings) -> Path:
+    def start(settings: Settings, app: Any = None) -> Path:
         path = Path(settings.principal_socket_path)
         sock = prepare_principal_listener(settings, self_uid=_other(1), sgadmin_uid=_other(2))
         config = uvicorn.Config(
-            create_principal_app(settings),
+            app if app is not None else create_principal_app(settings),
             http=http_protocol_for(settings),
             log_level="warning",
             access_log=False,
@@ -288,3 +291,35 @@ def test_other_peer_uid_is_closed_before_http(serve: Any, sock_dir: Path, target
     path = serve(_settings(sock_dir / "p.sock", principal_peer_uid=_other(5)))
     resp = _request(path, "POST", target, OP_BODY)
     assert resp == b""
+
+
+def _probe_app(settings: Settings) -> Any:
+    """The principal app plus one route that echoes the verified-peer mark."""
+    from fastapi import Request
+
+    app = create_principal_app(settings)
+
+    async def probe(request: Request) -> dict[str, Any]:
+        return {"verified": request.scope.get("state", {}).get(PEER_VERIFIED_STATE_KEY)}
+
+    app.add_api_route("/probe", probe, methods=["GET"])
+    return app
+
+
+@needs_peercred
+def test_listener_marks_a_verified_connection(serve: Any, sock_dir: Path) -> None:
+    """The peer-checked protocol puts the verified uid into the request's
+    ``scope["state"]`` -- the mark ``require_checked_listener`` demands."""
+    s = _settings(sock_dir / "p.sock", principal_peer_uid=_uid())
+    path = serve(s, _probe_app(s))
+    resp = _request(path, "GET", "/probe", "")
+    assert _status(resp) == 200
+    assert resp.endswith(b'{"verified":' + str(_uid()).encode() + b"}")
+
+
+def test_unchecked_listener_marks_nothing(serve: Any, sock_dir: Path) -> None:
+    """No peer uid configured: no protocol gate, so no mark is written."""
+    s = _settings(sock_dir / "p.sock")
+    path = serve(s, _probe_app(s))
+    resp = _request(path, "GET", "/probe", "")
+    assert _status(resp) == 200 and resp.endswith(b'{"verified":null}')

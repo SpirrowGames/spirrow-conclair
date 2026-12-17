@@ -8,8 +8,11 @@ checked raw by ``check_principal`` (422 ``PrincipalInvalid``), and
 
 ``evidence`` is typed only as an object here. Its contract (the PR-B dry-run
 JSON) is checked by ``services.operator_end.check_evidence`` *after* the
-principal is authorised, so an unauthorised caller gets the 403 whatever it
-sends.
+principal is authorised. The guarantee is narrower than "403 whatever it
+sends": this model is validated before the handler runs, so a body that
+fails it (``evidence`` not an object, a malformed ``ruling`` or
+``claimed_os_user``) is a 422 for any caller. For a schema-valid body, an
+unauthorised caller gets the 403 before any evidence check or DB read.
 """
 
 from __future__ import annotations

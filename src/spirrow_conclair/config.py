@@ -70,7 +70,8 @@ class Settings(BaseSettings):
     # close / relay routes behave as before (v4 Obj-3-4) -- and operator_end
     # refuses every call with 403 ``OperatorEndNotAllowed``
     # (reason ``peer_uid_unset``).
-    principal_peer_uid: int | None = None
+    # Range: a Linux ``uid_t`` other than ``(uid_t)-1``, which means "no uid".
+    principal_peer_uid: int | None = Field(default=None, ge=0, le=2**32 - 2)
     # principal -> hosts whose ``source='loop'`` rows it may close without the
     # claim token. JSON in the environment. Empty (the default) refuses every
     # operator_end call (fail-closed, v1 §2, msg-166). Exact-string matching

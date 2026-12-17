@@ -7,11 +7,16 @@ Order of decisions (v1 §2, v4 Obj-3-4):
 
 Before the transaction (``authorize_principal``):
 
+0. (route) the body must be schema-valid -- a malformed body is a 422
+   whoever sends it.
 1. ``principal_peer_uid`` unset -> 403 ``OperatorEndNotAllowed``
    (``peer_uid_unset``): without the per-connection peer check, nothing
    binds the declared principal to a caller.
 2. ``operator_end_grants`` empty -> 403 (``grants_empty``).
 3. principal not a key of the grants -> 403 (``principal``).
+3a. (route, ``principal_app.require_checked_listener``) the app was started
+   by ``main`` and this connection's peer uid was verified -> otherwise 403
+   (``startup_unchecked`` / ``peer_unverified``).
 
 Inside one transaction, after ``agent_session._locked`` (the one
 ``agent_sessions`` lock site):
@@ -22,7 +27,7 @@ Inside one transaction, after ``agent_session._locked`` (the one
 7. ``ended_at`` set -> 200 ``already_ended``; nothing is written, and
    ``audit_id`` is the existing audit row's id or ``null``.
 8. evidence contract (``check_evidence``) -> 422 ``evidence_missing`` /
-   ``evidence_mismatch``.
+   ``evidence_mismatch`` / ``evidence_unstorable``.
 9. ruling reference -> 422 ``ruling_not_found``.
 10. write ``ended_at`` / ``end_reason`` and INSERT the audit row; a failed
     INSERT rolls the close back with it (the caller owns the transaction).
@@ -127,7 +132,8 @@ def check_evidence(evidence: Mapping[str, Any], *, uuid: str, row: AgentSession)
 
     Every field below is required. Absent or wrongly typed ->
     ``evidence_missing``; present but false or naming another row ->
-    ``evidence_mismatch``. Unknown extra keys are kept and recorded. Where
+    ``evidence_mismatch``; anything ``jsonb`` cannot store ->
+    ``evidence_unstorable``. Unknown extra keys are kept and recorded. Where
     each field lives is taken from 8a0505c4's producer; the contract test
     feeds that producer's real output
     (``tests/data/operator_end/pr_b_dry_run_would_close.json``).
@@ -166,6 +172,71 @@ def check_evidence(evidence: Mapping[str, Any], *, uuid: str, row: AgentSession)
     # row to. It must equal the locked row's host exactly.
     if _get(line, "host", "evidence.row_open.claim_line.host", str) != row.host:
         raise _mismatch("evidence.row_open.claim_line.host")
+    # Every other identity the document asserts must agree with the locked
+    # row too, so a self-contradictory document is refused (PR #49 gate
+    # round 1, item 3). The producer emits all of these on would_close=true.
+    for key, want in (
+        ("project", row.project),
+        ("thread", row.thread_id),
+        ("identity", row.identity),
+    ):
+        if _get(line, key, f"evidence.row_open.claim_line.{key}", str) != want:
+            raise _mismatch(f"evidence.row_open.claim_line.{key}")
+    seen = _get(items["row_open"], "row", "evidence.row_open.row", dict)
+    for key, want in (
+        ("thread", row.thread_id),
+        ("identity", row.identity),
+        ("source", "loop"),
+    ):
+        if _get(seen, key, f"evidence.row_open.row.{key}", str) != want:
+            raise _mismatch(f"evidence.row_open.row.{key}")
+    if "ended_at" not in seen:
+        raise _missing("evidence.row_open.row.ended_at")
+    if seen["ended_at"] is not None:
+        raise _mismatch("evidence.row_open.row.ended_at")
+    check_storable(evidence)
+
+
+def _unstorable(path: str) -> ChatroomOperatorEndUnprocessableError:
+    return ChatroomOperatorEndUnprocessableError(
+        "evidence_unstorable",
+        f"evidence at {path} cannot be stored as PostgreSQL jsonb",
+        details={"field": path},
+    )
+
+
+def _storable_text(text: str) -> bool:
+    if "\x00" in text:
+        return False
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:  # an unpaired surrogate from a JSON escape
+        return False
+    return True
+
+
+def check_storable(value: Any, path: str = "evidence") -> None:
+    """Refuse what ``jsonb`` cannot hold, before the write, as a coded 422
+    (``evidence_unstorable``): U+0000 or an unpaired surrogate in any key or
+    string, and a non-finite number (Python's JSON decoder accepts ``NaN`` /
+    ``Infinity``). Walks every nesting level. Pinned by
+    tests/unit/test_operator_end.py::test_unstorable_evidence_is_refused and
+    tests/integration/test_api_operator_end.py::test_nul_in_evidence_is_a_coded_422.
+    """
+    if isinstance(value, str):
+        if not _storable_text(value):
+            raise _unstorable(path)
+    elif isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            raise _unstorable(path)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str) or not _storable_text(key):
+                raise _unstorable(path)
+            check_storable(item, f"{path}.{key}")
+    elif isinstance(value, list):
+        for i, item in enumerate(value):
+            check_storable(item, f"{path}[{i}]")
 
 
 async def ruling_exists(session: AsyncSession, ruling: str) -> bool:
@@ -241,6 +312,7 @@ __all__ = [
     "EVIDENCE_ITEMS",
     "authorize_principal",
     "check_evidence",
+    "check_storable",
     "end_reason_for",
     "operator_end",
     "ruling_exists",

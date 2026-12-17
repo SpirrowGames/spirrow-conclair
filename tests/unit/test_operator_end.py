@@ -30,12 +30,13 @@ from spirrow_conclair.exceptions import (
     ChatroomPrincipalInvalidError,
 )
 from spirrow_conclair.models import AgentSession
-from spirrow_conclair.principal_app import create_principal_app
+from spirrow_conclair.principal_app import create_principal_app, decode_ucred_uid
 from spirrow_conclair.schemas.operator_end import OperatorEndRequest
 from spirrow_conclair.services.operator_end import (
     END_REASON_PREFIX,
     authorize_principal,
     check_evidence,
+    check_storable,
     end_reason_for,
 )
 
@@ -100,7 +101,15 @@ REQUIRED = [
     ],
     ("evidence", "run_ended", "run_ended"),
     ("evidence", "row_open", "claim_line"),
-    *[("evidence", "row_open", "claim_line", field) for field in ("uuid", "host", "v2", "verdict")],
+    *[
+        ("evidence", "row_open", "claim_line", field)
+        for field in ("uuid", "host", "v2", "verdict", "project", "thread", "identity")
+    ],
+    ("evidence", "row_open", "row"),
+    *[
+        ("evidence", "row_open", "row", field)
+        for field in ("thread", "identity", "source", "ended_at")
+    ],
 ]
 
 
@@ -154,6 +163,14 @@ def test_an_item_that_does_not_hold_is_refused(item: str) -> None:
         (("evidence", "row_open", "claim_line", "host"), "host-b"),
         (("evidence", "row_open", "claim_line", "v2"), False),
         (("evidence", "row_open", "claim_line", "verdict"), "duplicate"),
+        # PR #49 gate round 1 item 3: a document contradicting itself.
+        (("evidence", "row_open", "claim_line", "project"), "another-project"),
+        (("evidence", "row_open", "claim_line", "thread"), "T-other"),
+        (("evidence", "row_open", "claim_line", "identity"), "Bohr"),
+        (("evidence", "row_open", "row", "thread"), "T-other"),
+        (("evidence", "row_open", "row", "identity"), "Bohr"),
+        (("evidence", "row_open", "row", "source"), "hook"),
+        (("evidence", "row_open", "row", "ended_at"), "2026-12-07T00:00:00Z"),
     ],
     ids=lambda v: ".".join(v) if isinstance(v, tuple) else str(v),
 )
@@ -263,6 +280,65 @@ def test_grants_and_peer_uid_default_to_disabled_and_parse_from_env(
     s = _settings()
     assert s.operator_end_grants == {OPERATOR: ["host-a", "host-b"]}
     assert s.principal_peer_uid == 1234
+
+
+def test_claim_line_identity_checked_against_a_row_with_null_identity() -> None:
+    with pytest.raises(ChatroomOperatorEndUnprocessableError) as exc:
+        check_evidence(_evidence(), uuid=UUID, row=_row(identity=None))
+    assert _code(exc) == ("evidence_mismatch", "evidence.row_open.claim_line.identity")
+
+
+@pytest.mark.parametrize(
+    ("mutate", "field"),
+    [
+        (lambda ev: ev.__setitem__("extra", "a\x00b"), "evidence.extra"),
+        (
+            lambda ev: ev["evidence"]["run_ended"]["observed"].__setitem__("note", "\x00"),
+            "evidence.evidence.run_ended.observed.note",
+        ),
+        (
+            lambda ev: ev["evidence"]["no_process"].__setitem__("k\x00", 1),
+            "evidence.evidence.no_process",
+        ),
+        (lambda ev: ev.__setitem__("extra", ["ok", "\ud800"]), "evidence.extra[1]"),
+        (lambda ev: ev.__setitem__("extra", float("nan")), "evidence.extra"),
+        (lambda ev: ev.__setitem__("extra", {"x": float("inf")}), "evidence.extra.x"),
+    ],
+)
+def test_unstorable_evidence_is_refused(mutate: Any, field: str) -> None:
+    ev = _evidence()
+    mutate(ev)
+    with pytest.raises(ChatroomOperatorEndUnprocessableError) as exc:
+        check_evidence(ev, uuid=UUID, row=_row())
+    assert _code(exc) == ("evidence_unstorable", field)
+
+
+def test_storable_evidence_passes_the_storage_check() -> None:
+    check_storable(_evidence())
+    check_storable({"n": 1.5, "s": "\u00e9", "l": [None, True, {"k": "v"}]})
+
+
+@pytest.mark.parametrize("uid", [0, 1000, 2**31 - 1, 2**31, 2**32 - 2])
+def test_ucred_uid_is_unsigned(uid: int) -> None:
+    """Linux ``struct ucred`` is ``pid_t`` (signed) then ``uid_t`` /
+    ``gid_t`` (unsigned): uid 2**31 must not come back negative."""
+    import struct
+
+    assert decode_ucred_uid(struct.pack("iII", 4242, uid, 5)) == uid
+
+
+@pytest.mark.parametrize("uid", ["-1", str(2**32 - 1), str(2**32)])
+def test_peer_uid_outside_the_uid_t_range_is_refused(
+    monkeypatch: pytest.MonkeyPatch, uid: str
+) -> None:
+    monkeypatch.setenv("PRINCIPAL_PEER_UID", uid)
+    with pytest.raises(ValidationError):
+        _settings()
+
+
+def test_peer_uid_top_of_range_is_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PRINCIPAL_PEER_UID", str(2**32 - 2))
+    assert _settings().principal_peer_uid == 2**32 - 2
 
 
 def test_peer_uid_is_one_int_not_a_list(monkeypatch: pytest.MonkeyPatch) -> None:

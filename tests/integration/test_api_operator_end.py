@@ -43,6 +43,7 @@ OPERATOR = "google:operator@example.com"
 OTHER = "google:other@example.com"
 RELAY = "tailnet:magickit-relay"
 RULING_PROJECT = "rulings"
+PEER_UID = 4242
 RULING = f"{RULING_PROJECT}/msg-001"
 LOOP: dict[str, Any] = {
     "project": _FX["row"]["project"],
@@ -71,20 +72,38 @@ def _body(**over: Any) -> dict[str, Any]:
     }
 
 
-def _make_uds(**update: Any) -> Callable[[], AsyncClient]:
+def _make_uds(*, checked: bool = True, **update: Any) -> Callable[[], AsyncClient]:
+    """The principal app. ``checked=True`` stands in for the listener ``main``
+    builds: it sets the startup flag ``main`` sets after the startup check,
+    and puts the peer uid the peer-checked protocol would have verified into
+    each request's ``scope["state"]`` (the real protocol does this on a real
+    socket: tests/unit/test_operator_end_startup.py::
+    test_listener_marks_a_verified_connection)."""
     from spirrow_conclair.config import get_settings
-    from spirrow_conclair.principal_app import create_principal_app
+    from spirrow_conclair.principal_app import PEER_VERIFIED_STATE_KEY, create_principal_app
 
     settings = get_settings().model_copy(
         update={
             "relay_principal": RELAY,
-            "principal_peer_uid": 4242,
+            "principal_peer_uid": PEER_UID,
             "operator_end_grants": {OPERATOR: [HOST]},
             **update,
         }
     )
     app = create_principal_app(settings)
-    return lambda: AsyncClient(transport=ASGITransport(app=app), base_url="http://principal")
+    if not checked:
+        return lambda: AsyncClient(transport=ASGITransport(app=app), base_url="http://principal")
+    app.state.operator_end_startup_checked = True
+
+    async def listener(scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            scope = {
+                **scope,
+                "state": {**scope.get("state", {}), PEER_VERIFIED_STATE_KEY: PEER_UID},
+            }
+        await app(scope, receive, send)
+
+    return lambda: AsyncClient(transport=ASGITransport(app=listener), base_url="http://principal")
 
 
 @pytest.fixture
@@ -225,6 +244,39 @@ async def test_authorisation_comes_before_the_row_lookup(client: AsyncClient) ->
     assert (status, error_type) == (403, "OperatorEndNotAllowed")
 
 
+async def test_exported_factory_without_checked_listener_is_refused(
+    seeded: None, db_session: AsyncSession
+) -> None:
+    """PR #49 gate round 1 item 1: ``create_principal_app`` served by anything
+    but ``main``'s checked listener does not run operator_end, even with
+    grants and a peer uid configured."""
+    async with _make_uds(checked=False)() as uds:
+        status, error_type, details = _err(await _call(uds))
+    assert (status, error_type, details.get("reason")) == (
+        403,
+        "OperatorEndNotAllowed",
+        "startup_unchecked",
+    )
+    from spirrow_conclair.config import get_settings
+    from spirrow_conclair.principal_app import PEER_VERIFIED_STATE_KEY, create_principal_app
+
+    app = create_principal_app(
+        get_settings().model_copy(
+            update={"principal_peer_uid": PEER_UID, "operator_end_grants": {OPERATOR: [HOST]}}
+        )
+    )
+    app.state.operator_end_startup_checked = True
+    for state in ({}, {PEER_VERIFIED_STATE_KEY: PEER_UID + 1}, {PEER_VERIFIED_STATE_KEY: None}):
+
+        async def asgi(scope: Any, receive: Any, send: Any, state: Any = state) -> None:
+            await app({**scope, "state": dict(state)}, receive, send)
+
+        async with AsyncClient(transport=ASGITransport(app=asgi), base_url="http://p") as uds:
+            status, error_type, details = _err(await _call(uds))
+        assert (status, details.get("reason")) == (403, "peer_unverified"), state
+    await _assert_untouched(db_session)
+
+
 # --- row states ----------------------------------------------------------------
 
 
@@ -306,6 +358,25 @@ async def test_ruling_that_names_no_msg_is_refused(
     await _assert_untouched(db_session)
 
 
+@pytest.mark.parametrize(
+    "where",
+    ["value", "key"],
+)
+async def test_nul_in_evidence_is_a_coded_422(
+    uds: AsyncClient, seeded: None, db_session: AsyncSession, where: str
+) -> None:
+    """PR #49 gate round 1 item 4: jsonb cannot hold U+0000; refused before
+    the write as ``evidence_unstorable``, not a DB failure."""
+    ev = _evidence()
+    if where == "value":
+        ev["evidence"]["run_ended"]["observed"]["extra"] = "a\u0000b"
+    else:
+        ev["evidence"]["no_lease"]["k\u0000"] = 1
+    status, error_type, _ = _err(await _call(uds, evidence=ev))
+    assert (status, error_type) == (422, "evidence_unstorable")
+    await _assert_untouched(db_session)
+
+
 # --- a failed audit write rolls the close back ---------------------------------------
 
 
@@ -346,9 +417,24 @@ def _req() -> OperatorEndRequest:
     return OperatorEndRequest.model_validate(_body())
 
 
-async def _blocked(task: asyncio.Task[Any]) -> None:
-    await asyncio.sleep(0.5)
-    assert not task.done(), "the second writer should be waiting on the row lock"
+async def _blocked(
+    task: asyncio.Task[Any], session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Wait until Postgres shows the second writer waiting on a lock in its
+    ``SELECT ... FOR UPDATE`` of ``agent_sessions`` -- observed, not inferred
+    from elapsed time (PR #49 gate round 1 item 6). A fresh session per poll:
+    ``pg_stat_activity`` is snapshotted per transaction."""
+    sql = text(
+        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+        "AND query ILIKE '%FROM agent_sessions%' AND query ILIKE '%FOR UPDATE%'"
+    )
+    for _ in range(200):
+        assert not task.done(), "the second writer finished without waiting on the lock"
+        async with session_factory() as probe:
+            if (await probe.scalar(sql) or 0) >= 1:
+                return
+        await asyncio.sleep(0.05)
+    raise AssertionError("the second writer never waited on the agent_sessions row lock")
 
 
 async def test_put_end_commits_first_then_operator_end_is_already_ended(
@@ -365,7 +451,7 @@ async def test_put_end_commits_first_then_operator_end_is_already_ended(
                 DeclareAgentSessionRequest(**{**LOOP, "kind": "end", "end_reason": "normal"}),
             )
             task = asyncio.create_task(_call(uds))
-            await _blocked(task)
+            await _blocked(task, session_factory)
     resp = await task
     assert resp.json()["result"] == "already_ended" and resp.json()["audit_id"] is None
     assert (await _row(db_session)).end_reason == "normal"
@@ -388,7 +474,7 @@ async def test_operator_end_commits_first_then_put_end_is_already_set(
                     json={**LOOP, "kind": "end", "end_reason": "normal"},
                 )
             )
-            await _blocked(task)
+            await _blocked(task, session_factory)
     resp = await task
     assert resp.status_code == 409
     assert resp.json()["details"] == {"field": "ended_at", "reason": "already_set"}

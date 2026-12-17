@@ -56,7 +56,10 @@ from spirrow_conclair.api.error_handlers import register_error_handlers
 from spirrow_conclair.api.relay import router as relay_router
 from spirrow_conclair.config import Settings, get_settings
 from spirrow_conclair.db import SessionDep, dispose_db, init_db
-from spirrow_conclair.exceptions import ChatroomRelayPermissionError
+from spirrow_conclair.exceptions import (
+    ChatroomOperatorEndPermissionError,
+    ChatroomRelayPermissionError,
+)
 from spirrow_conclair.schemas import (
     CloseThreadResponse,
     OpenThreadResponse,
@@ -155,6 +158,40 @@ async def uds_close_thread(
     )
 
 
+#: Key of the ASGI ``scope["state"]`` entry the peer-checked listener writes
+#: for a connection whose ``SO_PEERCRED`` uid it verified. Only
+#: ``peer_checked_protocol`` writes it; a client cannot (scope state is
+#: server-side), and this app's lifespan yields no state of its own.
+PEER_VERIFIED_STATE_KEY = "spirrow_conclair.principal_peer_uid_verified"
+
+
+def require_checked_listener(request: Request, settings: Settings) -> None:
+    """operator_end runs only behind the listener ``main`` builds.
+
+    Two pieces of server-generated state, both required:
+
+    - ``app.state.operator_end_startup_checked`` -- set by ``main`` only after
+      ``prepare_principal_listener`` ran ``check_operator_end_startup`` on the
+      socket it serves;
+    - ``scope["state"][PEER_VERIFIED_STATE_KEY]`` -- set per connection by
+      ``peer_checked_protocol`` to the verified peer uid, which must equal
+      ``principal_peer_uid``.
+
+    The same app served any other way (another ASGI server, a test
+    transport) gets 403 ``peer_unverified`` / ``startup_unchecked``:
+    tests/integration/test_api_operator_end.py::test_exported_factory_without_checked_listener_is_refused.
+    """
+    if not getattr(request.app.state, "operator_end_startup_checked", False):
+        raise ChatroomOperatorEndPermissionError(
+            "startup_unchecked", "operator_end is served only by the checked principal listener"
+        )
+    verified = request.scope.get("state", {}).get(PEER_VERIFIED_STATE_KEY)
+    if verified is None or verified != settings.principal_peer_uid:
+        raise ChatroomOperatorEndPermissionError(
+            "peer_unverified", "this connection's peer uid was not verified by the listener"
+        )
+
+
 sessions = APIRouter(prefix="/v1/agent_sessions", tags=["principal"])
 
 
@@ -172,7 +209,9 @@ async def uds_operator_end(
     """``services.operator_end`` holds the rules and their order. The relay
     principal is refused first, as on every non-relay UDS route."""
     _refuse_relay_principal(request, body.authenticated_principal)
-    hosts = authorize_principal(request.app.state.settings, body.authenticated_principal)
+    settings = request.app.state.settings
+    hosts = authorize_principal(settings, body.authenticated_principal)
+    require_checked_listener(request, settings)
     async with session.begin():
         result, row, audit_id = await operator_end(session, cc_session_uuid, body, hosts)
         response = OperatorEndResponse(
@@ -261,8 +300,16 @@ def bind_principal_socket(path: Path) -> socket.socket:
 
 # --- peer uid ----------------------------------------------------------------
 
-#: ``struct ucred`` of Linux ``SO_PEERCRED``: pid, uid, gid.
-_UCRED = struct.Struct("3i")
+#: ``struct ucred`` of Linux ``SO_PEERCRED``: ``pid_t`` (signed), then
+#: ``uid_t`` and ``gid_t`` (unsigned 32-bit). ``"3i"`` would read uid
+#: 2147483648 as negative: tests/unit/test_operator_end.py::test_ucred_uid_is_unsigned.
+_UCRED = struct.Struct("iII")
+
+
+def decode_ucred_uid(raw: bytes) -> int:
+    """The uid of a raw ``struct ucred``; raises ``struct.error`` on a bad size."""
+    _pid, uid, _gid = _UCRED.unpack(raw)
+    return int(uid)
 
 
 def peer_uid(sock: socket.socket) -> int | None:
@@ -272,11 +319,9 @@ def peer_uid(sock: socket.socket) -> int | None:
     if opt is None:
         return None
     try:
-        raw = sock.getsockopt(socket.SOL_SOCKET, opt, _UCRED.size)
-        _pid, uid, _gid = _UCRED.unpack(raw)
+        return decode_ucred_uid(sock.getsockopt(socket.SOL_SOCKET, opt, _UCRED.size))
     except (OSError, struct.error):
         return None
-    return int(uid)
 
 
 def peer_checked_protocol(base: type[asyncio.Protocol], allowed_uid: int) -> type[asyncio.Protocol]:
@@ -292,6 +337,11 @@ def peer_checked_protocol(base: type[asyncio.Protocol], allowed_uid: int) -> typ
             if uid != allowed_uid:
                 logger.warning("principal socket: peer uid %s refused", uid)
                 transport.close()
+                return
+            # Per connection: uvicorn copies ``app_state`` into every
+            # request's ``scope["state"]``; rebinding it on this instance
+            # marks this connection's requests only.
+            self.app_state = {**self.app_state, PEER_VERIFIED_STATE_KEY: uid}  # type: ignore[has-type]
 
     PeerCheckedProtocol.__name__ = f"PeerChecked{base.__name__}"
     return PeerCheckedProtocol
@@ -405,8 +455,12 @@ def main() -> None:
         self_uid=os.getuid(),  # type: ignore[attr-defined,unused-ignore]
         sgadmin_uid=_uid_of(SGADMIN_USER),
     )
+    app = create_principal_app(settings)
+    # ``prepare_principal_listener`` has just run ``check_operator_end_startup``
+    # on ``sock``; only now may operator_end serve (``require_checked_listener``).
+    app.state.operator_end_startup_checked = True
     config = uvicorn.Config(
-        create_principal_app(settings),
+        app,
         http=http_protocol_for(settings),
         log_level=settings.log_level.lower(),
         access_log=False,
@@ -418,6 +472,9 @@ __all__ = [
     "create_principal_app",
     "bind_principal_socket",
     "check_operator_end_startup",
+    "decode_ucred_uid",
+    "require_checked_listener",
+    "PEER_VERIFIED_STATE_KEY",
     "http_protocol_for",
     "peer_checked_protocol",
     "peer_uid",
