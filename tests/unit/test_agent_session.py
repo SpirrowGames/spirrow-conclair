@@ -115,11 +115,16 @@ def test_second_start_only_advances_last_declared_at() -> None:
 # --- fixed columns ---------------------------------------------------------
 
 
+def _changed(column: str) -> Any:
+    """A value that differs from the base for ``column`` and passes the schema."""
+    return 60 if column == "liveness_interval_s" else "changed"
+
+
 @pytest.mark.parametrize("column", [c for c in FIXED_COLUMNS if c != "source"])
 def test_every_fixed_column_is_immutable_on_hook_rows(column: str) -> None:
     row = _row(HOOK_BASE)
     with pytest.raises(ChatroomSessionConflictError) as info:
-        plan_declare(row, _req(HOOK_BASE, **{column: "changed"}), T1)
+        plan_declare(row, _req(HOOK_BASE, **{column: _changed(column)}), T1)
     assert info.value.details == {"field": column, "reason": "immutable"}
 
 
@@ -129,7 +134,7 @@ def test_every_fixed_column_is_immutable_on_hook_rows(column: str) -> None:
 def test_every_fixed_column_is_immutable_on_loop_rows(column: str) -> None:
     row = _row(LOOP_BASE)
     with pytest.raises(ChatroomSessionConflictError) as info:
-        plan_declare(row, _req(LOOP_BASE, **{column: "changed"}), T1)
+        plan_declare(row, _req(LOOP_BASE, **{column: _changed(column)}), T1)
     assert info.value.details == {"field": column, "reason": "immutable"}
 
 

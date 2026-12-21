@@ -250,7 +250,14 @@ class ChatroomOperatorEndNotFoundError(_CodedErrorMixin, ChatroomNotFoundError):
 
 
 class ChatroomOperatorEndStateError(_CodedErrorMixin, ChatroomStateError):
-    """``session_operator_end`` on a row that is not ``source='loop'`` (409 ``not_loop``)."""
+    """``session_operator_end`` refused by the row's state (409).
+
+    ``not_loop`` (not a ``source='loop'`` row); ``quiescence_unverifiable``
+    and ``not_quiescent`` (T-conclair-operator-end-stage2-prereqs), whose
+    ``details.signal`` names the check and, for ``not_quiescent``,
+    ``details.seconds_since`` how long ago the signal was seen. Never a
+    principal, an evidence value or an actor name.
+    """
 
 
 class ChatroomOperatorEndUnprocessableError(_CodedErrorMixin, ChatroomUnprocessableError):

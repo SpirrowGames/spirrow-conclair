@@ -26,11 +26,28 @@ Inside one transaction, after ``agent_session._locked`` (the one
 6. ``source != 'loop'`` -> 409 ``not_loop``.
 7. ``ended_at`` set -> 200 ``already_ended``; nothing is written, and
    ``audit_id`` is the existing audit row's id or ``null``.
+7a-7e. server-side quiescence (``check_quiescent``,
+   T-conclair-operator-end-stage2-prereqs v2 §2 as amended through v2.3,
+   msg-205 / msg-207 / msg-209 / msg-211, ruling B msg-204) -> 409
+   ``quiescence_unverifiable`` / ``not_quiescent``.
 8. evidence contract (``check_evidence``) -> 422 ``evidence_missing`` /
    ``evidence_mismatch`` / ``evidence_unstorable``.
 9. ruling reference -> 422 ``ruling_not_found``.
 10. write ``ended_at`` / ``end_reason`` and INSERT the audit row; a failed
     INSERT rolls the close back with it (the caller owns the transaction).
+
+Steps 1-3 read the *effective* grants -- what the principal app's startup
+matched against the approval record (``services.operator_end_approval``) --
+never ``Settings.operator_end_grants`` directly (v2.3 Obj-4-3).
+
+What step 7 establishes, and what it does not: the last liveness declaration
+Conclair *accepted* for this row is more than 3N old on the database clock,
+under the row lock that every declaration also takes. It does not establish
+that the runner, or any child process it left, has stopped -- a runner cut
+off from Conclair may still be working (v2.1 Obj-2-1). The host-side
+evidence (step 8) stays required, and this is not the liveness judgement of
+a Magickit identity claim (ADR-2026-12-08-27 is named here only to say this
+check is not that; its text was not read for this change).
 
 The server checks that the evidence is *consistent* -- the fields PR-B's
 dry-run emits are present, typed, say ``would_close``, and name this row --
@@ -41,8 +58,9 @@ not that it is *true*; it is recorded as sent.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -55,8 +73,15 @@ from spirrow_conclair.exceptions import (
     ChatroomOperatorEndStateError,
     ChatroomOperatorEndUnprocessableError,
 )
-from spirrow_conclair.models import AgentSession, AgentSessionOperatorEnd, Message
+from spirrow_conclair.models import (
+    AgentSession,
+    AgentSessionOperatorEnd,
+    ChatroomEvent,
+    ChatroomIdentity,
+    Message,
+)
 from spirrow_conclair.schemas.operator_end import RULING_RE, OperatorEndRequest
+from spirrow_conclair.services import agent_session as _agent_session
 from spirrow_conclair.services.agent_session import _locked
 
 #: D-3: the prefix of every end_reason this path writes, the same shape as
@@ -69,21 +94,50 @@ END_REASON_PREFIX = "operator_recovered (without claim token): "
 EVIDENCE_ITEMS = ("row_open", "no_process", "no_lease", "run_ended")
 
 
+#: The liveness contract's N in seconds (ruling B, msg-204; v2 §1, msg-205).
+#: The Mindwire loop runner declares this value on ``start`` and sends
+#: ``kind=declare`` every N seconds. A row declaring any other value -- or
+#: none -- is not closed here. The one constant on this side; the other side
+#: holds its own copy and a contract test on each side pins 300.
+LIVENESS_INTERVAL_S = 300
+
+#: How many intervals of silence make a row stale: 3, so two missed
+#: declarations in a row do not close it (v2 §1).
+STALE_INTERVALS = 3
+
+
+def stale_after(interval_s: int) -> timedelta:
+    return timedelta(seconds=STALE_INTERVALS * interval_s)
+
+
+def is_stale(last_declared_at: datetime, db_now: datetime, interval_s: int) -> bool:
+    """Strictly more than 3N old: exactly 3N is *not* stale (msg-204 "3 倍より古い").
+    Pinned at the boundary by tests/unit/test_operator_end_quiescence.py::test_is_stale_boundary."""
+    return db_now - last_declared_at > stale_after(interval_s)
+
+
 def end_reason_for(ruling: str) -> str:
     return f"{END_REASON_PREFIX}ruling={ruling}"
 
 
-def authorize_principal(settings: Settings, principal: str) -> list[str]:
-    """Steps 1-3: the hosts ``principal`` may close, or raise 403."""
+def authorize_principal(
+    settings: Settings, effective_grants: Mapping[str, list[str]], principal: str
+) -> list[str]:
+    """Steps 1-3: the hosts ``principal`` may close, or raise 403.
+
+    ``effective_grants`` is what startup matched against the approval record
+    (``services.operator_end_approval.resolve_effective_grants``); empty when
+    the match failed, whatever ``Settings.operator_end_grants`` holds.
+    """
     if settings.principal_peer_uid is None:
         raise ChatroomOperatorEndPermissionError(
             "peer_uid_unset",
             "operator_end is disabled while principal_peer_uid is unset",
         )
-    grants = settings.operator_end_grants
+    grants = effective_grants
     if not grants:
         raise ChatroomOperatorEndPermissionError(
-            "grants_empty", "operator_end is disabled (operator_end_grants is empty)"
+            "grants_empty", "operator_end is disabled (no effective operator_end grants)"
         )
     hosts = grants.get(principal)
     if hosts is None:
@@ -253,6 +307,100 @@ async def ruling_exists(session: AsyncSession, ruling: str) -> bool:
     return found is not None
 
 
+# --- server-side quiescence (steps 7a-7e) ---------------------------------
+
+
+def _unverifiable(signal: str, message: str) -> ChatroomOperatorEndStateError:
+    return ChatroomOperatorEndStateError(
+        "quiescence_unverifiable", message, details={"signal": signal}
+    )
+
+
+def _not_quiescent(signal: str, seconds_since: float | None) -> ChatroomOperatorEndStateError:
+    details: dict[str, Any] = {"signal": signal}
+    if seconds_since is not None:
+        details["seconds_since"] = int(seconds_since)
+    return ChatroomOperatorEndStateError(
+        "not_quiescent", "the row is not quiescent by the server's own records", details=details
+    )
+
+
+_NON_ALNUM = re.compile(r"[^a-z0-9]", re.IGNORECASE | re.ASCII)
+
+
+def _approx_key(name: str) -> str:
+    """The approximate key of the auxiliary activity check (v2.1 Obj-2-4).
+
+    Private on purpose (v2.2 Obj-3-2): it folds ``a-bc`` and ``ab-c`` together,
+    so it is used only to *add* refusals, only for actors absent from the
+    registry copy, and never to decide that two names are one identity.
+    The identity contract stays exact match (``services.identity``).
+    """
+    return _NON_ALNUM.sub("", name).lower()
+
+
+def _actor_is_row_identity(actor: str, identity: str, registered: set[str]) -> bool:
+    if actor == identity:
+        return True
+    if actor in registered:  # another registered identity: never folded
+        return False
+    return _approx_key(actor) == _approx_key(identity)
+
+
+async def check_quiescent(
+    session: AsyncSession,
+    row: AgentSession,
+    *,
+    db_now: datetime,
+    server_uptime_s: float,
+) -> None:
+    """Steps 7a-7e, under the row lock; raise 409 or return.
+
+    7a. ``liveness_interval_s`` is not the contract's N (NULL included) ->
+        ``quiescence_unverifiable`` (``signal=contract``).
+    7b. ``last_declared_at`` is not more than 3N old on ``db_now`` ->
+        ``not_quiescent`` (``signal=liveness``). Every declaration takes the
+        same row lock, so none lands between this and the close.
+    7c. this process has served for at most 3N -> ``not_quiescent``
+        (``signal=server_recent_start``): while Conclair was down no
+        declaration could arrive either.
+    7d. ``identity`` NULL or not in the registry copy (exact match) ->
+        ``quiescence_unverifiable`` (``signal=identity``).
+    7e. auxiliary, refusal only: an event in the row's project within 3N whose
+        actor is the identity, or an unregistered actor with the same
+        approximate key -> ``not_quiescent`` (``signal=activity``). Events do
+        not take the row lock, so this is never a reason *to* close.
+    """
+    interval = row.liveness_interval_s
+    if interval != LIVENESS_INTERVAL_S:
+        raise _unverifiable("contract", "the row is not under the liveness contract")
+    assert interval is not None
+    window = stale_after(interval)
+    if not is_stale(row.last_declared_at, db_now, interval):
+        raise _not_quiescent("liveness", (db_now - row.last_declared_at).total_seconds())
+    if server_uptime_s <= window.total_seconds():
+        raise _not_quiescent("server_recent_start", None)
+    identity = row.identity
+    if identity is None:
+        raise _unverifiable("identity", "the row has no identity to check activity against")
+    registered = set((await session.scalars(select(ChatroomIdentity.name))).all())
+    if identity not in registered:
+        raise _unverifiable("identity", "the row's identity is not in the registry copy")
+    actors = (
+        await session.execute(
+            select(ChatroomEvent.actor, ChatroomEvent.timestamp)
+            .where(
+                ChatroomEvent.project == row.project,
+                ChatroomEvent.timestamp > db_now - window,
+            )
+            .order_by(ChatroomEvent.timestamp.desc())
+        )
+    ).all()
+    for actor, at in actors:
+        if _actor_is_row_identity(actor, identity, registered):
+            raise _not_quiescent("activity", (db_now - at).total_seconds())
+
+
 async def _existing_audit_id(session: AsyncSession, uuid: str) -> int | None:
     result: int | None = await session.scalar(
         select(AgentSessionOperatorEnd.id).where(AgentSessionOperatorEnd.cc_session_uuid == uuid)
@@ -266,12 +414,15 @@ async def operator_end(
     req: OperatorEndRequest,
     hosts: list[str],
     *,
-    now: datetime | None = None,
+    server_uptime_s: float,
 ) -> tuple[str, AgentSession, int | None]:
     """Steps 4-10 inside the caller's transaction.
 
     Returns ``(result, row, audit_id)``. ``hosts`` is what
-    ``authorize_principal`` returned for ``req.authenticated_principal``.
+    ``authorize_principal`` returned for ``req.authenticated_principal``;
+    ``server_uptime_s`` is how long this process has served (step 7c).
+    ``ended_at`` / ``closed_at`` are the database clock read once after the
+    lock, the same value the staleness judgement used.
     """
     row = await _locked(session, uuid)
     if row is None:
@@ -284,13 +435,14 @@ async def operator_end(
         raise ChatroomOperatorEndStateError("not_loop", "only a source='loop' row can be closed")
     if row.ended_at is not None:
         return "already_ended", row, await _existing_audit_id(session, uuid)
+    now = await _agent_session.db_now(session)
+    await check_quiescent(session, row, db_now=now, server_uptime_s=server_uptime_s)
     check_evidence(req.evidence, uuid=uuid, row=row)
     if not await ruling_exists(session, req.ruling):
         raise ChatroomOperatorEndUnprocessableError(
             "ruling_not_found", "the msg the ruling names does not exist"
         )
 
-    now = now or datetime.now(UTC)
     row.ended_at = now
     row.end_reason = end_reason_for(req.ruling)
     audit = AgentSessionOperatorEnd(
@@ -310,8 +462,13 @@ async def operator_end(
 __all__ = [
     "END_REASON_PREFIX",
     "EVIDENCE_ITEMS",
+    "LIVENESS_INTERVAL_S",
+    "STALE_INTERVALS",
     "authorize_principal",
     "check_evidence",
+    "check_quiescent",
+    "is_stale",
+    "stale_after",
     "check_storable",
     "end_reason_for",
     "operator_end",

@@ -51,6 +51,9 @@ class DeclareAgentSessionRequest(BaseModel):
     transcript_path: str | None = Field(default=None, max_length=4000)
     mindwire_session_id: str | None = Field(default=None, max_length=200)
     thread_id: str | None = Field(default=None, max_length=200)
+    #: The liveness contract's N in seconds (T-conclair-operator-end-stage2-prereqs,
+    #: 0017). A fixed column: compared on every declaration like the others.
+    liveness_interval_s: int | None = Field(default=None, gt=0, le=32767)
     started_at: datetime | None = None
     ended_at: datetime | None = None
     end_reason: str | None = Field(default=None, max_length=2000)
@@ -81,6 +84,7 @@ class AgentSession(BaseModel):
     transcript_path: str | None
     thread_id: str | None
     source: AgentSessionSource
+    liveness_interval_s: int | None
     started_at: datetime
     last_declared_at: datetime
     ended_at: datetime | None

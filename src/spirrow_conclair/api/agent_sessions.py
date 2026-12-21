@@ -44,6 +44,7 @@ def to_response(row: AgentSessionRow) -> AgentSession:
         transcript_path=row.transcript_path,
         thread_id=row.thread_id,
         source=row.source,
+        liveness_interval_s=row.liveness_interval_s,
         started_at=row.started_at,
         last_declared_at=row.last_declared_at,
         ended_at=row.ended_at,

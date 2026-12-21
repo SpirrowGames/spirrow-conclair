@@ -38,6 +38,12 @@ async def dispose_db() -> None:
     _sessionmaker = None
 
 
+def get_sessionmaker() -> async_sessionmaker[AsyncSession]:
+    if _sessionmaker is None:
+        raise RuntimeError("DB not initialized; init_db() must run during app startup")
+    return _sessionmaker
+
+
 async def get_session() -> AsyncIterator[AsyncSession]:
     if _sessionmaker is None:
         raise RuntimeError("DB not initialized; init_db() must run during app startup")

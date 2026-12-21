@@ -33,17 +33,28 @@ Rules, in evaluation order, for an existing row (msg-1320 §2 with msg-1322):
    refused as ``already_set``.
 4. ``kind='end'``: allowed only while ``ended_at`` is NULL. Otherwise it is
    refused as ``already_set``.
+4a. ``kind='declare'`` on a ``source='loop'`` row whose ``ended_at`` is set:
+   refused as ``already_ended`` and nothing is written
+   (T-conclair-operator-end-stage2-prereqs v2 §1, msg-205). A runner that
+   gets it stops the turn: the row was closed under it.
 5. ``kind='start'`` on a ``source='hook'`` row: ``ended_at`` / ``end_reason``
    go back to NULL (D7: a hook's end is unverified, and a SessionStart
    re-declaration withdraws it). Loop rows are not reset.
 6. ``last_declared_at = now``.
+
+Clock (v2.1 Obj-2-2, msg-207): ``declare`` takes ``now`` from the database
+(``SELECT clock_timestamp()``) once, after the row lock, for every kind; the
+application clock is not used. ``session_operator_end`` judges staleness
+against the same clock under the same lock, so a writer's clock skew cannot
+make a fresh row look stale.
 """
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -65,6 +76,7 @@ FIXED_COLUMNS = (
     "host",
     "mindwire_session_id",
     "thread_id",
+    "liveness_interval_s",
 )
 
 
@@ -89,6 +101,7 @@ def _insert_values(uuid: str, req: DeclareAgentSessionRequest, now: datetime) ->
         "mindwire_session_id": req.mindwire_session_id,
         "thread_id": req.thread_id,
         "source": req.source,
+        "liveness_interval_s": req.liveness_interval_s,
         "started_at": req.started_at or now,
         "last_declared_at": now,
         "ended_at": None,
@@ -153,6 +166,10 @@ def plan_declare(
         updates["ended_at"] = req.ended_at or now
         updates["end_reason"] = req.end_reason
 
+    # 4a. A liveness declaration on a closed loop row: refused, nothing written.
+    if req.kind == "declare" and row.source == "loop" and row.ended_at is not None:
+        raise _conflict("ended_at", "already_ended")
+
     # 5. D7 withdrawal: hook rows only.
     if req.kind == "start" and row.source == "hook":
         updates["ended_at"] = None
@@ -174,17 +191,30 @@ async def _locked(session: AsyncSession, uuid: str) -> AgentSession | None:
     return await session.get(AgentSession, uuid, with_for_update=True, populate_existing=True)
 
 
+async def db_now(session: AsyncSession) -> datetime:
+    """The database's wall clock at the moment of the call.
+
+    ``clock_timestamp()``, not ``now()``: PostgreSQL's ``now()`` is the start
+    of the transaction, which can precede a lock wait (msg-202 B2). The one
+    place both ``declare`` and ``session_operator_end`` read the clock, so a
+    test can pin it.
+    """
+    value: datetime = await session.scalar(select(func.clock_timestamp()))
+    return value
+
+
 async def declare(
     session: AsyncSession,
     uuid: str,
     req: DeclareAgentSessionRequest,
-    *,
-    now: datetime | None = None,
 ) -> AgentSession:
-    """Apply one declaration inside the caller's transaction and return the row."""
-    now = now or datetime.now(UTC)
+    """Apply one declaration inside the caller's transaction and return the row.
 
+    ``now`` is the database clock read after the first lock attempt (module
+    docstring, "Clock").
+    """
     row = await _locked(session, uuid)
+    now = await db_now(session)
     if row is None:
         inserted = await session.scalar(
             pg_insert(AgentSession)

@@ -41,6 +41,7 @@ import os
 import socket
 import stat
 import struct
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -50,6 +51,7 @@ from fastapi import APIRouter, FastAPI, Request, status
 from fastapi import Path as PathParam
 
 from spirrow_conclair import __version__
+from spirrow_conclair import db as _db
 from spirrow_conclair.api import messages as messages_api
 from spirrow_conclair.api import threads as threads_api
 from spirrow_conclair.api.error_handlers import register_error_handlers
@@ -75,6 +77,10 @@ from spirrow_conclair.schemas.uds import (
 from spirrow_conclair.services.agent_session import derive_board_state
 from spirrow_conclair.services.identity import note_identity
 from spirrow_conclair.services.operator_end import authorize_principal, operator_end
+from spirrow_conclair.services.operator_end_approval import (
+    ApprovalVerdict,
+    resolve_effective_grants,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -88,9 +94,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # ``spirrow_conclair.main`` builds the whole TCP app at import time.
     init_db(app.state.settings)
     try:
+        await apply_operator_end_approval(app)
         yield
     finally:
         await dispose_db()
+
+
+async def apply_operator_end_approval(app: FastAPI) -> ApprovalVerdict:
+    """Match the grants this app loaded against the approval record and store
+    the result as ``app.state.operator_end_effective_grants`` -- the only
+    grants operator_end authorises against (v2.3 Obj-4-3). Logs one line with
+    no principal and no host. Pinned by
+    tests/integration/test_api_operator_end.py::test_mismatched_approval_refuses_the_call."""
+    async with _db.get_sessionmaker()() as session:
+        verdict = await resolve_effective_grants(session, app.state.settings)
+    app.state.operator_end_effective_grants = verdict.effective_grants
+    logger.info(verdict.log_line())
+    return verdict
 
 
 SOCKET_MODE = 0o660
@@ -210,10 +230,15 @@ async def uds_operator_end(
     principal is refused first, as on every non-relay UDS route."""
     _refuse_relay_principal(request, body.authenticated_principal)
     settings = request.app.state.settings
-    hosts = authorize_principal(settings, body.authenticated_principal)
+    hosts = authorize_principal(
+        settings, request.app.state.operator_end_effective_grants, body.authenticated_principal
+    )
     require_checked_listener(request, settings)
+    uptime = time.monotonic() - request.app.state.started_monotonic
     async with session.begin():
-        result, row, audit_id = await operator_end(session, cc_session_uuid, body, hosts)
+        result, row, audit_id = await operator_end(
+            session, cc_session_uuid, body, hosts, server_uptime_s=uptime
+        )
         response = OperatorEndResponse(
             result=result,  # type: ignore[arg-type,unused-ignore]
             cc_session_uuid=row.cc_session_uuid,
@@ -240,6 +265,10 @@ def create_principal_app(settings: Settings | None = None) -> FastAPI:
         redoc_url=None,
     )
     app.state.settings = settings
+    # Empty until the lifespan has matched the approval record: an app that
+    # never ran it authorises nothing (fail-closed).
+    app.state.operator_end_effective_grants = {}
+    app.state.started_monotonic = time.monotonic()
     register_error_handlers(app)
     app.include_router(writes)
     app.include_router(relay_router)
