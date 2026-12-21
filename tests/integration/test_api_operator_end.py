@@ -18,7 +18,10 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
+import time
 from collections.abc import AsyncIterator, Callable
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -28,11 +31,12 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from spirrow_conclair.models import AgentSession, AgentSessionOperatorEnd
+from spirrow_conclair.models import AgentSession, AgentSessionOperatorEnd, Message
 from spirrow_conclair.schemas.agent_session import DeclareAgentSessionRequest
 from spirrow_conclair.schemas.operator_end import OperatorEndRequest
 from spirrow_conclair.services import agent_session as agent_session_svc
 from spirrow_conclair.services import operator_end as operator_end_svc
+from spirrow_conclair.services import operator_end_approval as approval_svc
 
 FIXTURE = Path(__file__).parent.parent / "data" / "operator_end" / "pr_b_dry_run_would_close.json"
 _FX: dict[str, Any] = json.loads(FIXTURE.read_text(encoding="utf-8"))
@@ -55,7 +59,10 @@ LOOP: dict[str, Any] = {
     "thread_id": _FX["row"]["thread_id"],
     "mindwire_session_id": SECRET,
     "transcript_path": "/t.jsonl",
+    "liveness_interval_s": 300,
 }
+#: Long enough that step 7c (server_recent_start) never fires by accident.
+UPTIME_S = 10_000.0
 
 
 def _evidence() -> dict[str, Any]:
@@ -72,7 +79,13 @@ def _body(**over: Any) -> dict[str, Any]:
     }
 
 
-def _make_uds(*, checked: bool = True, **update: Any) -> Callable[[], AsyncClient]:
+def _make_uds(
+    *,
+    checked: bool = True,
+    effective: dict[str, list[str]] | None = None,
+    uptime_s: float = UPTIME_S,
+    **update: Any,
+) -> Callable[[], AsyncClient]:
     """The principal app. ``checked=True`` stands in for the listener ``main``
     builds: it sets the startup flag ``main`` sets after the startup check,
     and puts the peer uid the peer-checked protocol would have verified into
@@ -80,7 +93,7 @@ def _make_uds(*, checked: bool = True, **update: Any) -> Callable[[], AsyncClien
     socket: tests/unit/test_operator_end_startup.py::
     test_listener_marks_a_verified_connection)."""
     from spirrow_conclair.config import get_settings
-    from spirrow_conclair.principal_app import PEER_VERIFIED_STATE_KEY, create_principal_app
+    from spirrow_conclair.principal_app import create_principal_app
 
     settings = get_settings().model_copy(
         update={
@@ -91,8 +104,21 @@ def _make_uds(*, checked: bool = True, **update: Any) -> Callable[[], AsyncClien
         }
     )
     app = create_principal_app(settings)
+    # Stands in for a matched approval (services.operator_end_approval): the
+    # effective grants are the settings' unless a test says otherwise. The
+    # approval match itself is exercised by the tests at the end of the file.
+    app.state.operator_end_effective_grants = (
+        settings.operator_end_grants if effective is None else effective
+    )
+    app.state.started_monotonic = time.monotonic() - uptime_s
+    return _client_for(app, checked=checked)
+
+
+def _client_for(app: Any, *, checked: bool = True) -> Callable[[], AsyncClient]:
     if not checked:
         return lambda: AsyncClient(transport=ASGITransport(app=app), base_url="http://principal")
+    from spirrow_conclair.principal_app import PEER_VERIFIED_STATE_KEY
+
     app.state.operator_end_startup_checked = True
 
     async def listener(scope: Any, receive: Any, send: Any) -> None:
@@ -113,9 +139,35 @@ async def uds(client: AsyncClient) -> AsyncIterator[AsyncClient]:
         yield c
 
 
+async def _backdate(
+    session_factory: async_sessionmaker[AsyncSession], uuid: str = UUID, seconds: float = 901
+) -> None:
+    async with session_factory() as s:
+        await s.execute(
+            text(
+                "UPDATE agent_sessions SET last_declared_at = "
+                "clock_timestamp() - make_interval(secs => :secs) WHERE cc_session_uuid = :u"
+            ),
+            {"secs": seconds, "u": uuid},
+        )
+        await s.commit()
+
+
+async def _register(session_factory: async_sessionmaker[AsyncSession], *names: str) -> None:
+    async with session_factory() as s:
+        for name in names:
+            await s.execute(
+                text("INSERT INTO chatroom_identities (name) VALUES (:n) ON CONFLICT DO NOTHING"),
+                {"n": name},
+            )
+        await s.commit()
+
+
 @pytest.fixture
-async def seeded(client: AsyncClient) -> None:
-    """An open loop row, and the msg the ruling names."""
+async def seeded(client: AsyncClient, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    """An open loop row under the liveness contract whose last declaration is
+    more than 3N old, its identity in the registry copy, and the msg the
+    ruling names (in another project, so its event is not row activity)."""
     r = await client.put(f"/v1/agent_sessions/{UUID}", json={**LOOP, "kind": "start"})
     assert r.status_code == 200, r.text
     r = await client.post(
@@ -123,6 +175,8 @@ async def seeded(client: AsyncClient) -> None:
         json={"thread_id": "T-r", "title": "r", "owner": "Bohr", "propose_content": "ruling"},
     )
     assert r.status_code == 201, r.text
+    await _backdate(session_factory)
+    await _register(session_factory, LOOP["identity"])
 
 
 async def _call(uds: AsyncClient, uuid: str = UUID, **over: Any) -> Any:
@@ -502,7 +556,9 @@ async def test_operator_end_commits_first_then_put_end_is_already_set(
     async with session_factory() as first:
         async with first.begin():
             holder = await _holder_pid(first)
-            result, _, _ = await operator_end_svc.operator_end(first, UUID, _req(), [HOST])
+            result, _, _ = await operator_end_svc.operator_end(
+                first, UUID, _req(), [HOST], server_uptime_s=UPTIME_S
+            )
             assert result == "ended"
             task = asyncio.create_task(
                 client.put(
@@ -546,3 +602,343 @@ async def test_audit_rows_refuse_update_and_delete(
         await db_session.execute(text(sql))
     await db_session.rollback()
     assert await _audits(db_session) == 1
+
+
+# --- T-conclair-operator-end-stage2-prereqs: server-side quiescence ---------------------
+#
+# Design v2 (msg-205) as amended through v2.3 (msg-211), go msg-212; ruling B
+# (msg-204). Every refusal below writes nothing: the row stays open and no
+# audit row appears.
+
+
+async def test_recent_declaration_refuses_even_consistent_evidence(
+    client: AsyncClient, uds: AsyncClient, seeded: None, db_session: AsyncSession
+) -> None:
+    r = await client.put(f"/v1/agent_sessions/{UUID}", json={**LOOP, "kind": "declare"})
+    assert r.status_code == 200, r.text
+    status, error_type, details = _err(await _call(uds))
+    assert (status, error_type, details["signal"]) == (409, "not_quiescent", "liveness")
+    await _assert_untouched(db_session)
+
+
+async def test_declaration_time_is_the_db_clock(
+    client: AsyncClient, uds: AsyncClient, db_session: AsyncSession
+) -> None:
+    """``start`` and ``declare`` take ``clock_timestamp()`` after the lock; an
+    application clock is not consulted (v2.1 Obj-2-2), so a row is fresh
+    right after ``start`` whatever the writer's clock says."""
+    r = await client.put(f"/v1/agent_sessions/{UUID}", json={**LOOP, "kind": "start"})
+    assert r.status_code == 200, r.text
+    lag = await db_session.scalar(
+        text(
+            "SELECT extract(epoch FROM clock_timestamp() - last_declared_at) "
+            "FROM agent_sessions WHERE cc_session_uuid = :u"
+        ),
+        {"u": UUID},
+    )
+    assert 0 <= float(lag) < 60
+    status, error_type, details = _err(await _call(uds))
+    assert (status, error_type, details["signal"]) == (409, "not_quiescent", "liveness")
+
+
+@pytest.mark.parametrize(
+    ("offset", "closes"),
+    [(timedelta(seconds=900), False), (timedelta(seconds=900, microseconds=1), True)],
+    ids=["exactly-3N", "3N-plus-1us"],
+)
+async def test_3n_boundary_on_one_pinned_db_clock(
+    uds: AsyncClient,
+    seeded: None,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    offset: timedelta,
+    closes: bool,
+) -> None:
+    """The judgement reads the DB clock in one place (``agent_session.db_now``);
+    pinned here, ``last_declared_at = db_now - 900 s`` is refused and one
+    microsecond older closes (v2.2 Obj-3-6)."""
+    pinned = await db_session.scalar(text("SELECT clock_timestamp()"))
+    async with db_session.begin():
+        await db_session.execute(
+            text("UPDATE agent_sessions SET last_declared_at = :t WHERE cc_session_uuid = :u"),
+            {"t": pinned - offset, "u": UUID},
+        )
+
+    async def fixed(_session: AsyncSession) -> Any:
+        return pinned
+
+    monkeypatch.setattr(agent_session_svc, "db_now", fixed)
+    resp = await _call(uds)
+    if closes:
+        assert resp.status_code == 200 and resp.json()["result"] == "ended", resp.text
+        assert (await _row(db_session)).ended_at == pinned
+    else:
+        status, error_type, details = _err(resp)
+        assert (status, error_type, details["signal"]) == (409, "not_quiescent", "liveness")
+        await _assert_untouched(db_session)
+
+
+@pytest.mark.parametrize("interval", [None, 60])
+async def test_row_outside_the_contract_is_unverifiable(
+    client: AsyncClient,
+    uds: AsyncClient,
+    seeded: None,
+    db_session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+    interval: int | None,
+) -> None:
+    other = "u-contract"
+    body = {**LOOP, "kind": "start", "liveness_interval_s": interval}
+    r = await client.put(f"/v1/agent_sessions/{other}", json=body)
+    assert r.status_code == 200, r.text
+    await _backdate(session_factory, other, 3600)
+    status, error_type, details = _err(await _call(uds, uuid=other))
+    assert (status, error_type, details["signal"]) == (409, "quiescence_unverifiable", "contract")
+    assert (await _row(db_session, other)).ended_at is None
+    assert await _audits(db_session) == 0
+
+
+async def test_recent_server_start_is_not_quiescent(seeded: None, db_session: AsyncSession) -> None:
+    async with _make_uds(uptime_s=0.0)() as uds:
+        status, error_type, details = _err(await _call(uds))
+    assert (status, error_type, details["signal"]) == (409, "not_quiescent", "server_recent_start")
+    await _assert_untouched(db_session)
+
+
+async def test_unregistered_identity_is_unverifiable(
+    uds: AsyncClient, seeded: None, db_session: AsyncSession
+) -> None:
+    async with db_session.begin():
+        await db_session.execute(text("DELETE FROM chatroom_identities"))
+    status, error_type, details = _err(await _call(uds))
+    assert (status, error_type, details["signal"]) == (409, "quiescence_unverifiable", "identity")
+    await _assert_untouched(db_session)
+
+
+async def _event(db: AsyncSession, actor: str, thread: str = "T-elsewhere") -> None:
+    async with db.begin():
+        await db.execute(
+            text(
+                "INSERT INTO chatroom_events (project, timestamp, actor, action, thread_id) "
+                "VALUES (:p, clock_timestamp(), :a, 'mark_read', :t)"
+            ),
+            {"p": LOOP["project"], "a": actor, "t": thread},
+        )
+
+
+@pytest.mark.parametrize("actor", [LOOP["identity"], "heisen-berg", "HEISENBERG"])
+async def test_activity_anywhere_in_the_project_refuses(
+    uds: AsyncClient, seeded: None, db_session: AsyncSession, actor: str
+) -> None:
+    """Another thread of the same project counts (v2 §2 step 5); an
+    unregistered spelling variant counts too (v2.1 Obj-2-4)."""
+    await _event(db_session, actor)
+    status, error_type, details = _err(await _call(uds))
+    assert (status, error_type, details["signal"]) == (409, "not_quiescent", "activity")
+    assert actor not in json.dumps(details)
+    await _assert_untouched(db_session)
+
+
+async def test_registered_other_identity_is_not_folded_into_the_row(
+    uds: AsyncClient,
+    seeded: None,
+    db_session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _register(session_factory, "Heisen-berg")
+    await _event(db_session, "Heisen-berg")
+    resp = await _call(uds)
+    assert resp.status_code == 200 and resp.json()["result"] == "ended", resp.text
+
+
+async def test_declare_holding_the_lock_makes_operator_end_refuse(
+    uds: AsyncClient,
+    seeded: None,
+    db_session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A declaration that holds the row lock first is seen by operator_end,
+    which waits on that lock (msg-204: the judgement is under the lock)."""
+    async with session_factory() as first:
+        async with first.begin():
+            holder = await _holder_pid(first)
+            await agent_session_svc.declare(
+                first, UUID, DeclareAgentSessionRequest(**{**LOOP, "kind": "declare"})
+            )
+            task = asyncio.create_task(_call(uds))
+            await _blocked(task, session_factory, holder)
+    status, error_type, details = _err(await task)
+    assert (status, error_type, details["signal"]) == (409, "not_quiescent", "liveness")
+    await _assert_untouched(db_session)
+
+
+async def test_declare_after_the_close_is_already_ended(
+    client: AsyncClient, uds: AsyncClient, seeded: None, db_session: AsyncSession
+) -> None:
+    resp = await _call(uds)
+    assert resp.json()["result"] == "ended", resp.text
+    ended = await _row(db_session)
+    before = ended.last_declared_at
+    r = await client.put(f"/v1/agent_sessions/{UUID}", json={**LOOP, "kind": "declare"})
+    assert r.status_code == 409
+    assert r.json()["details"] == {"field": "ended_at", "reason": "already_ended"}
+    assert (await _row(db_session)).last_declared_at == before
+
+
+async def test_response_carries_liveness_interval(client: AsyncClient, seeded: None) -> None:
+    r = await client.get("/v1/agent_sessions", params={"project": LOOP["project"]})
+    assert r.status_code == 200
+    (item,) = r.json()["items"]
+    assert item["liveness_interval_s"] == 300
+    assert "mindwire_session_id" not in item
+
+
+async def test_liveness_interval_is_immutable(client: AsyncClient, seeded: None) -> None:
+    r = await client.put(
+        f"/v1/agent_sessions/{UUID}", json={**LOOP, "kind": "declare", "liveness_interval_s": 60}
+    )
+    assert r.status_code == 409
+    assert r.json()["details"] == {"field": "liveness_interval_s", "reason": "immutable"}
+
+
+# --- the startup approval match (v2.2 Obj-3-4 / 3-5, v2.3 Obj-4-2 / 4-3) -------------
+
+
+async def _authenticated_msg(
+    uds_client: AsyncClient, db: AsyncSession, principal: str, thread: str, content: str
+) -> str:
+    r = await uds_client.post(
+        f"/v1/projects/{RULING_PROJECT}/threads",
+        json={
+            "thread_id": thread,
+            "title": thread,
+            "owner": "Fermi",
+            "propose_content": content,
+            "authenticated_principal": principal,
+        },
+    )
+    assert r.status_code == 201, r.text
+    db.expire_all()
+    msg_id = await db.scalar(
+        select(Message.msg_id).where(Message.project == RULING_PROJECT, Message.thread_id == thread)
+    )
+    assert msg_id is not None
+    return f"{RULING_PROJECT}/{msg_id}"
+
+
+async def _run_match(
+    grants: dict[str, list[str]], approval: str, caplog: pytest.LogCaptureFixture
+) -> tuple[Any, str]:
+    from spirrow_conclair.config import get_settings
+    from spirrow_conclair.principal_app import apply_operator_end_approval, create_principal_app
+
+    settings = get_settings().model_copy(
+        update={
+            "relay_principal": RELAY,
+            "principal_peer_uid": PEER_UID,
+            "operator_end_grants": grants,
+            "operator_end_approval_msg": approval,
+        }
+    )
+    app = create_principal_app(settings)
+    with caplog.at_level(logging.INFO, logger="spirrow_conclair.principal_app"):
+        await apply_operator_end_approval(app)
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("operator_end ")]
+    return app, lines[-1]
+
+
+async def _approval_setup(
+    db: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    anchor_principal: str | None,
+    approver: str,
+) -> str:
+    """Post an anchor (optional) and an approval naming HOST through the
+    principal app, so both carry a recorded ``authenticated_principal``;
+    point the code anchor at the first. Returns the approval reference."""
+    async with _make_uds()() as writer:
+        if anchor_principal is not None:
+            anchor = await _authenticated_msg(writer, db, anchor_principal, "T-anchor", "ruling")
+            project, msg_id = anchor.split("/")
+            monkeypatch.setattr(approval_svc, "OPERATOR_END_OWNER_ANCHOR", (project, msg_id))
+        return await _authenticated_msg(
+            writer, db, approver, "T-approve", f"approve\nAPPROVED-HOSTS: {HOST}\n"
+        )
+
+
+async def test_mismatched_approval_refuses_the_call(
+    seeded: None,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Non-empty settings grants, approval record unmatched (the anchor is
+    unset in this release): the startup match leaves no effective grants, a
+    call by the very principal and host the settings name is refused, and
+    neither ``agent_sessions`` nor the audit table changes (v2.3 Obj-4-3)."""
+    approval = await _approval_setup(
+        db_session, monkeypatch, anchor_principal=None, approver=OPERATOR
+    )
+    app, line = await _run_match({OPERATOR: [HOST]}, approval, caplog)
+    assert line == "operator_end disabled (approval mismatch: anchor)"
+    assert OPERATOR not in line and HOST not in line
+    assert app.state.operator_end_effective_grants == {}
+    app.state.started_monotonic = time.monotonic() - UPTIME_S
+    async with _client_for(app)() as uds:
+        status, error_type, details = _err(await _call(uds))
+    assert (status, error_type, details["reason"]) == (403, "OperatorEndNotAllowed", "grants_empty")
+    await _assert_untouched(db_session)
+
+
+async def test_matched_approval_enables_the_call(
+    seeded: None,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The control: anchor and approval by the same principal, grants equal to
+    the approval -- the same call closes the row."""
+    approval = await _approval_setup(
+        db_session, monkeypatch, anchor_principal=OPERATOR, approver=OPERATOR
+    )
+    app, line = await _run_match({OPERATOR: [HOST]}, approval, caplog)
+    assert line == f"operator_end enabled (approval {approval.split('/')[1]} matched)"
+    app.state.started_monotonic = time.monotonic() - UPTIME_S
+    async with _client_for(app)() as uds:
+        resp = await _call(uds)
+    assert resp.status_code == 200 and resp.json()["result"] == "ended", resp.text
+
+
+async def test_self_approval_by_another_principal_is_refused(
+    seeded: None,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """X posts its own approval and the grants are set to match X exactly:
+    the anchor names the owner, so the match fails (v2.3 Obj-4-2)."""
+    approval = await _approval_setup(
+        db_session, monkeypatch, anchor_principal=OPERATOR, approver=OTHER
+    )
+    app, line = await _run_match({OTHER: [HOST]}, approval, caplog)
+    assert line == "operator_end disabled (approval mismatch: anchor)"
+    app.state.started_monotonic = time.monotonic() - UPTIME_S
+    async with _client_for(app)() as uds:
+        resp = await _call(uds, authenticated_principal=OTHER)
+    assert _err(resp)[0] == 403
+    await _assert_untouched(db_session)
+
+
+async def test_unapproved_host_is_a_mismatch(
+    seeded: None,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Approved: HOST. Grants: HOST plus a host added afterwards."""
+    approval = await _approval_setup(
+        db_session, monkeypatch, anchor_principal=OPERATOR, approver=OPERATOR
+    )
+    _, line = await _run_match({OPERATOR: [HOST, "host-c"]}, approval, caplog)
+    assert line == "operator_end disabled (approval mismatch: hosts)"

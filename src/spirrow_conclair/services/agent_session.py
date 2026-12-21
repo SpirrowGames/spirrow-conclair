@@ -199,7 +199,9 @@ async def db_now(session: AsyncSession) -> datetime:
     place both ``declare`` and ``session_operator_end`` read the clock, so a
     test can pin it.
     """
-    value: datetime = await session.scalar(select(func.clock_timestamp()))
+    value: datetime | None = await session.scalar(select(func.clock_timestamp()))
+    if value is None:  # clock_timestamp() is never NULL; kept for the type
+        raise RuntimeError("clock_timestamp() returned NULL")
     return value
 
 

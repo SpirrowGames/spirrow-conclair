@@ -129,3 +129,50 @@ def test_0012_refuses_a_loop_row_without_session_id(scratch_url: str) -> None:
     # The two legal shapes go in.
     asyncio.run(_exec_autocommit(scratch_url, insert.format(u="u-3", s="loop", m="'x'")))
     asyncio.run(_exec_autocommit(scratch_url, insert.format(u="u-4", s="hook", m="NULL")))
+
+
+def _column_exists(url: str, table: str, column: str) -> bool:
+    found = asyncio.run(
+        _scalar(
+            url,
+            "SELECT 1 FROM information_schema.columns WHERE table_name = :t AND column_name = :c",
+            {"t": table, "c": column},
+        )
+    )
+    return found is not None
+
+
+LIVENESS_CHECK = "agent_sessions_liveness_interval_check"
+
+
+def test_0017_upgrade_downgrade_upgrade(scratch_url: str) -> None:
+    """T-conclair-operator-end-stage2-prereqs: liveness_interval_s."""
+    cfg = Config("alembic.ini")
+    cfg.set_main_option("sqlalchemy.url", scratch_url)
+
+    command.upgrade(cfg, "head")
+    assert _column_exists(scratch_url, "agent_sessions", "liveness_interval_s")
+    assert _constraint_exists(scratch_url, LIVENESS_CHECK)
+
+    command.downgrade(cfg, "0016")
+    assert not _column_exists(scratch_url, "agent_sessions", "liveness_interval_s")
+    assert not _constraint_exists(scratch_url, LIVENESS_CHECK)
+    assert _scalar_table_exists(scratch_url, "agent_session_operator_ends")
+
+    command.upgrade(cfg, "head")
+    assert _column_exists(scratch_url, "agent_sessions", "liveness_interval_s")
+
+
+def test_0017_refuses_a_non_positive_interval(scratch_url: str) -> None:
+    cfg = Config("alembic.ini")
+    cfg.set_main_option("sqlalchemy.url", scratch_url)
+    command.upgrade(cfg, "head")
+    with pytest.raises(IntegrityError):
+        asyncio.run(
+            _exec_autocommit(
+                scratch_url,
+                "INSERT INTO agent_sessions (cc_session_uuid, project, source, "
+                "started_at, last_declared_at, liveness_interval_s) "
+                "VALUES ('u', 'p', 'hook', now(), now(), 0)",
+            )
+        )
