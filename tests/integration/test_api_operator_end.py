@@ -341,6 +341,8 @@ async def test_exported_factory_without_checked_listener_is_refused(
         )
     )
     app.state.operator_end_startup_checked = True
+    # As if the approval had matched, so the peer check is what refuses.
+    app.state.operator_end_effective_grants = {OPERATOR: [HOST]}
     for state in ({}, {PEER_VERIFIED_STATE_KEY: PEER_UID + 1}, {PEER_VERIFIED_STATE_KEY: None}):
 
         async def asgi(scope: Any, receive: Any, send: Any, state: Any = state) -> None:
@@ -658,11 +660,11 @@ async def test_3n_boundary_on_one_pinned_db_clock(
     pinned here, ``last_declared_at = db_now - 900 s`` is refused and one
     microsecond older closes (v2.2 Obj-3-6)."""
     pinned = await db_session.scalar(text("SELECT clock_timestamp()"))
-    async with db_session.begin():
-        await db_session.execute(
-            text("UPDATE agent_sessions SET last_declared_at = :t WHERE cc_session_uuid = :u"),
-            {"t": pinned - offset, "u": UUID},
-        )
+    await db_session.execute(
+        text("UPDATE agent_sessions SET last_declared_at = :t WHERE cc_session_uuid = :u"),
+        {"t": pinned - offset, "u": UUID},
+    )
+    await db_session.commit()
 
     async def fixed(_session: AsyncSession) -> Any:
         return pinned
@@ -708,22 +710,22 @@ async def test_recent_server_start_is_not_quiescent(seeded: None, db_session: As
 async def test_unregistered_identity_is_unverifiable(
     uds: AsyncClient, seeded: None, db_session: AsyncSession
 ) -> None:
-    async with db_session.begin():
-        await db_session.execute(text("DELETE FROM chatroom_identities"))
+    await db_session.execute(text("DELETE FROM chatroom_identities"))
+    await db_session.commit()
     status, error_type, details = _err(await _call(uds))
     assert (status, error_type, details["signal"]) == (409, "quiescence_unverifiable", "identity")
     await _assert_untouched(db_session)
 
 
 async def _event(db: AsyncSession, actor: str, thread: str = "T-elsewhere") -> None:
-    async with db.begin():
-        await db.execute(
-            text(
-                "INSERT INTO chatroom_events (project, timestamp, actor, action, thread_id) "
-                "VALUES (:p, clock_timestamp(), :a, 'mark_read', :t)"
-            ),
-            {"p": LOOP["project"], "a": actor, "t": thread},
-        )
+    await db.execute(
+        text(
+            "INSERT INTO chatroom_events (project, timestamp, actor, action, thread_id) "
+            "VALUES (:p, clock_timestamp(), :a, 'mark_read', :t)"
+        ),
+        {"p": LOOP["project"], "a": actor, "t": thread},
+    )
+    await db.commit()
 
 
 @pytest.mark.parametrize("actor", [LOOP["identity"], "heisen-berg", "HEISENBERG"])
