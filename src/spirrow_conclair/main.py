@@ -81,8 +81,7 @@ async def _declaration_listener_heartbeat(app: FastAPI) -> None:
     declaration request (``app.state.declaration_failed``, set by the middleware in
     ``create_app``). Pinned by tests/unit/test_operator_end_quiescence.py::
     test_heartbeat_breaks_the_window_after_a_failure (PR #50 gate round 3).
-    A late beat, however it was delayed, is caught by the database gap check
-    in ``record_listener_heartbeat`` (PR #50 gate round 4, finding 1).
+    ``record_listener_heartbeat`` catches a late beat.
     """
     broken = False
     while True:

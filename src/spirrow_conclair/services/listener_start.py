@@ -34,11 +34,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from spirrow_conclair.models.listener_start import DECLARATION_LISTENER, ListenerStart
 
 HEARTBEAT_INTERVAL_S = 30
-#: A heartbeat older than this means the listener is not available, and a
-#: committed heartbeat this long after the previous one -- a missed or
-#: delayed beat, wherever the delay was -- opens a new window (PR #50 gate
-#: round 4, finding 1; pinned by tests/integration/test_api_operator_end.py::
-#: test_heartbeat_restarts_the_window_only_after_a_gap).
+#: An older heartbeat means not available; a heartbeat committed longer
+#: after the previous one opens a new window (pinned by
+#: tests/integration/test_api_operator_end.py::test_heartbeat_restarts_the_window_only_after_a_gap).
 AVAILABILITY_GAP_S = HEARTBEAT_INTERVAL_S * 3 // 2
 
 
