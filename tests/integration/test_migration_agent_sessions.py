@@ -204,24 +204,3 @@ def test_0017_refuses_an_interval_on_a_hook_row(scratch_url: str) -> None:
             "VALUES ('u-loop', 'p', 'loop', 'ms', now(), now(), 300)",
         )
     )
-
-
-def test_0018_upgrade_downgrade_upgrade(scratch_url: str) -> None:
-    """listener_starts (PR #50 gate round 1, finding 2)."""
-    cfg = Config("alembic.ini")
-    cfg.set_main_option("sqlalchemy.url", scratch_url)
-    command.upgrade(cfg, "head")
-    assert _scalar_table_exists(scratch_url, "listener_starts")
-    with pytest.raises(IntegrityError):
-        asyncio.run(
-            _exec_autocommit(
-                scratch_url,
-                "INSERT INTO listener_starts (listener, started_at, last_seen_at) "
-                "VALUES ('other', now(), now())",
-            )
-        )
-    command.downgrade(cfg, "0017")
-    assert not _scalar_table_exists(scratch_url, "listener_starts")
-    assert _column_exists(scratch_url, "agent_sessions", "liveness_interval_s")
-    command.upgrade(cfg, "head")
-    assert _scalar_table_exists(scratch_url, "listener_starts")

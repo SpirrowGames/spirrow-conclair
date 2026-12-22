@@ -20,7 +20,6 @@ from spirrow_conclair.models.identity import (  # noqa: E402, F401
     IdentityRegistryMeta,
     IdentityWarning,
 )
-from spirrow_conclair.models.listener_start import ListenerStart  # noqa: E402, F401
 from spirrow_conclair.models.message import Message  # noqa: E402, F401
 from spirrow_conclair.models.operator_end import AgentSessionOperatorEnd  # noqa: E402, F401
 from spirrow_conclair.models.project_control import (  # noqa: E402, F401
@@ -47,5 +46,4 @@ __all__ = [
     "ProjectControlHistory",
     "ProjectSummonHistory",
     "AgentSessionOperatorEnd",
-    "ListenerStart",
 ]
