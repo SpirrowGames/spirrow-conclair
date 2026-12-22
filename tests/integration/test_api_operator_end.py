@@ -1011,9 +1011,8 @@ async def test_heartbeat_restarts_the_window_only_after_a_gap(
     restarts: bool,
 ) -> None:
     """Round 2, finding 1: a heartbeat keeps the window across a short pause
-    and opens a new one after a gap longer than ``AVAILABILITY_GAP_S``.
-    Round 4, finding 1: 75 s is a successful write delayed past the 60 s
-    beat."""
+    and opens a new one after a gap longer than ``AVAILABILITY_GAP_S``
+    (75 s: a delayed write, round 4)."""
     from spirrow_conclair.services.listener_start import (
         DECLARATION_LISTENER,
         record_listener_heartbeat,
