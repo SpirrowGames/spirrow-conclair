@@ -10,8 +10,11 @@ Step 7c of ``session_operator_end`` reads the record through
 ``listener_availability`` and treats the listener as continuously available
 since ``started_at`` only while ``last_seen_at`` is at most
 ``AVAILABILITY_GAP_S`` old. A heartbeat that finds a gap longer than that
-starts a new window. A gap shorter than ``AVAILABILITY_GAP_S`` (90 s) can
-hide at most one of a runner's 300 s declarations inside a 900 s window.
+starts a new window. ``main`` also starts a new window after a failed beat,
+a late beat or a failed declaration request, so short outages do not add up
+inside one window (PR #50 gate round 3). An outage that fails neither a
+beat nor a declaration request reaching this listener goes unseen; it
+refused no declaration that reached it.
 
 Both writes evaluate ``clock_timestamp()`` in the UPDATE itself, after the
 conflicting row's lock is held, so a lock wait never backdates them (PR #50

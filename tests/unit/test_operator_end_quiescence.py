@@ -8,6 +8,7 @@ tests/integration/test_api_operator_end.py.
 from __future__ import annotations
 
 import ast
+import asyncio
 import inspect
 import json
 import textwrap
@@ -508,3 +509,116 @@ def test_principal_uptime_starts_at_lifespan_startup() -> None:
         assert first is not None and first >= before
     with TestClient(app):
         assert app.state.started_monotonic > first
+
+
+# --- PR #50 gate round 3: the heartbeat in main.lifespan -------------------
+
+
+def _main(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """``spirrow_conclair.main`` builds an app at import time, which reads
+    ``DATABASE_URL``."""
+    monkeypatch.setenv("DATABASE_URL", DB)
+    from spirrow_conclair import main
+
+    return main
+
+
+class _FakeSession:
+    async def __aenter__(self) -> _FakeSession:
+        return self
+
+    async def __aexit__(self, *_exc: Any) -> None:
+        return None
+
+    async def commit(self) -> None:
+        return None
+
+
+def _fake_writes(monkeypatch: pytest.MonkeyPatch, fail: set[int]) -> list[str]:
+    """Record each listener write as ``start``/``beat``; write number ``n``
+    in ``fail`` raises."""
+    main = _main(monkeypatch)
+    writes: list[str] = []
+
+    def writer(kind: str) -> Any:
+        async def write(_session: Any, _listener: str) -> None:
+            writes.append(kind)
+            if len(writes) in fail:
+                raise ConnectionError("db down")
+
+        return write
+
+    monkeypatch.setattr(main, "get_sessionmaker", lambda: _FakeSession)
+    monkeypatch.setattr(main, "record_listener_start", writer("start"))
+    monkeypatch.setattr(main, "record_listener_heartbeat", writer("beat"))
+    monkeypatch.setattr(main, "HEARTBEAT_INTERVAL_S", 0.02)
+    # A frozen heartbeat clock: no beat is "late" unless a test moves it.
+    monkeypatch.setattr(main, "_clock", lambda: 0.0)
+    return writes
+
+
+async def _until(cond: Any) -> None:
+    for _ in range(500):
+        if cond():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition never held")
+
+
+async def test_heartbeat_breaks_the_window_after_a_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real lifespan beats while serving; a failed beat makes the next
+    committed write a new window (``start``), then beats resume; the task
+    is gone when the lifespan exits."""
+    main = _main(monkeypatch)
+    writes = _fake_writes(monkeypatch, fail={3})
+    app = main.create_app(Settings(database_url=DB))
+    async with main.lifespan(app):
+        await _until(lambda: len(writes) >= 6)
+        task = app.state.listener_heartbeat
+    assert task.done()
+    assert writes[:5] == ["start", "beat", "beat", "start", "beat"]
+
+
+async def test_failed_declaration_breaks_the_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 5xx on a declaration request sets the flag the heartbeat consumes."""
+    main = _main(monkeypatch)
+    writes = _fake_writes(monkeypatch, fail=set())
+    app = main.create_app(Settings(database_url=DB))
+    async with main.lifespan(app):
+        await _until(lambda: len(writes) >= 2)
+        app.state.declaration_failed = True
+        await _until(lambda: "start" in writes[2:])
+        assert app.state.declaration_failed is False
+    i = writes.index("start", 2)
+    assert writes[i + 1 :] == ["beat"] * len(writes[i + 1 :])
+
+
+async def test_late_beat_breaks_the_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A beat later than 1.5 intervals after the last committed one (the
+    loop was stalled) opens a new window."""
+    main = _main(monkeypatch)
+    writes = _fake_writes(monkeypatch, fail=set())
+    clock = [0.0]
+    monkeypatch.setattr(main, "_clock", lambda: clock[0])
+    app = main.create_app(Settings(database_url=DB))
+    async with main.lifespan(app):
+        await _until(lambda: len(writes) >= 2)
+        clock[0] += 10.0
+        await _until(lambda: "start" in writes[1:])
+
+
+def test_declaration_5xx_sets_the_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No DB initialised: the declaration route fails with 500, and the
+    middleware marks it; a GET does not."""
+    main = _main(monkeypatch)
+    app = main.create_app(Settings(database_url=DB))
+    client = TestClient(app, raise_server_exceptions=False)
+    client.get("/v1/agent_sessions?project=p")
+    assert app.state.declaration_failed is False
+    r = client.put(
+        "/v1/agent_sessions/u-1", json={"kind": "start", "project": "p", "source": "hook"}
+    )
+    assert r.status_code >= 500
+    assert app.state.declaration_failed is True

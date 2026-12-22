@@ -5,13 +5,17 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from spirrow_conclair import __version__
 from spirrow_conclair.api import (
@@ -50,8 +54,9 @@ async def lifespan(app: FastAPI):
     init_db(settings)
     heartbeat: asyncio.Task[None] | None = None
     try:
-        await _record_declaration_listener_start()
-        heartbeat = asyncio.create_task(_declaration_listener_heartbeat())
+        await _write_listener(record_listener_start)
+        heartbeat = asyncio.create_task(_declaration_listener_heartbeat(app))
+        app.state.listener_heartbeat = heartbeat
         yield
     finally:
         if heartbeat is not None:
@@ -61,26 +66,46 @@ async def lifespan(app: FastAPI):
         await dispose_db()
 
 
-async def _record_declaration_listener_start() -> None:
-    """Open this startup's availability window for step 7c of operator_end
-    (0018). A failure stops the startup (``services.listener_start``)."""
+async def _write_listener(write: Callable[[AsyncSession, str], Awaitable[None]]) -> None:
+    """One committed availability write (0018). At startup a failure stops
+    the startup (``services.listener_start``)."""
     async with get_sessionmaker()() as session:
-        await record_listener_start(session, DECLARATION_LISTENER)
+        await write(session, DECLARATION_LISTENER)
         await session.commit()
 
 
-async def _declaration_listener_heartbeat() -> None:
-    """Report availability every ``HEARTBEAT_INTERVAL_S`` while serving. A
-    failed beat is logged and retried; missed beats make step 7c refuse and,
-    past ``AVAILABILITY_GAP_S``, start a new window (fail-closed)."""
+#: The heartbeat's clock; a module name so a test can stall it without
+#: stalling the event loop's own ``time.monotonic``.
+_clock = time.monotonic
+
+
+async def _declaration_listener_heartbeat(app: FastAPI) -> None:
+    """Report availability every ``HEARTBEAT_INTERVAL_S`` while serving.
+
+    The window is broken -- the next committed write opens a new one with
+    ``record_listener_start`` -- after a failed beat, a beat later than
+    1.5 intervals after the last committed one, or a failed declaration
+    request (``app.state.declaration_failed``, set by the middleware in
+    ``create_app``). Pinned by tests/unit/test_operator_end_quiescence.py::
+    test_heartbeat_breaks_the_window_after_a_failure (PR #50 gate round 3).
+    """
+    last_ok = _clock()
+    broken = False
     while True:
         await asyncio.sleep(HEARTBEAT_INTERVAL_S)
+        if _clock() - last_ok > 1.5 * HEARTBEAT_INTERVAL_S:
+            broken = True
+        if app.state.declaration_failed:
+            app.state.declaration_failed = False
+            broken = True
         try:
-            async with get_sessionmaker()() as session:
-                await record_listener_heartbeat(session, DECLARATION_LISTENER)
-                await session.commit()
-        except Exception:  # noqa: BLE001 - keep beating; the gap is the signal
+            await _write_listener(record_listener_start if broken else record_listener_heartbeat)
+        except Exception:  # noqa: BLE001 - keep beating; the window stays broken
+            broken = True
             logger.warning("declaration listener heartbeat failed")
+        else:
+            broken = False
+            last_ok = _clock()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -94,6 +119,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.settings = settings
+    app.state.declaration_failed = False
+
+    @app.middleware("http")
+    async def _mark_declaration_failure(request: Request, call_next: Any) -> Any:
+        # A declaration this listener could not accept breaks the
+        # availability window (``_declaration_listener_heartbeat``).
+        is_declaration = request.method == "PUT" and request.url.path.startswith(
+            "/v1/agent_sessions/"
+        )
+        try:
+            response = await call_next(request)
+        except Exception:
+            if is_declaration:
+                app.state.declaration_failed = True
+            raise
+        if is_declaration and response.status_code >= 500:
+            app.state.declaration_failed = True
+        return response
 
     register_error_handlers(app)
     app.include_router(threads_router)
