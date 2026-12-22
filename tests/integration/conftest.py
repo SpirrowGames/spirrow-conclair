@@ -62,8 +62,9 @@ def _run_migrations(database_url: str) -> Iterator[None]:
     test loops.
     """
     os.environ["DATABASE_URL"] = database_url
-    from alembic import command
     from alembic.config import Config
+
+    from alembic import command
 
     cfg = Config("alembic.ini")
     cfg.set_main_option("sqlalchemy.url", database_url)

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import CheckConstraint, Index, Text
+from sqlalchemy import CheckConstraint, Index, SmallInteger, Text
 from sqlalchemy.dialects.postgresql import TIMESTAMP
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -39,12 +39,19 @@ class AgentSession(Base):
     last_declared_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
     ended_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
     end_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: The liveness contract's N, declared by the loop runner on ``start``
+    #: (0017). NULL: the row is not under the contract.
+    liveness_interval_s: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
 
     __table_args__ = (
         CheckConstraint(f"source IN {AGENT_SESSION_SOURCES}", name="agent_sessions_source_check"),
         CheckConstraint(
             "source <> 'loop' OR mindwire_session_id IS NOT NULL",
             name="agent_sessions_loop_session_id_check",
+        ),
+        CheckConstraint(
+            "liveness_interval_s IS NULL OR (source = 'loop' AND liveness_interval_s > 0)",
+            name="agent_sessions_liveness_interval_check",
         ),
         Index("idx_agent_sessions_identity", "identity"),
         Index("idx_agent_sessions_project", "project"),

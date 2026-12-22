@@ -227,29 +227,29 @@ def _settings(**over: Any) -> Settings:
 def test_peer_uid_unset_refuses_even_with_grants() -> None:
     s = _settings(operator_end_grants={OPERATOR: ["host-a"]})
     with pytest.raises(ChatroomOperatorEndPermissionError) as exc:
-        authorize_principal(s, OPERATOR)
+        authorize_principal(s, s.operator_end_grants, OPERATOR)
     assert exc.value.details == {"code": "OperatorEndNotAllowed", "reason": "peer_uid_unset"}
 
 
 def test_empty_grants_refuse() -> None:
     with pytest.raises(ChatroomOperatorEndPermissionError) as exc:
-        authorize_principal(_settings(principal_peer_uid=1234), OPERATOR)
+        authorize_principal(_settings(principal_peer_uid=1234), {}, OPERATOR)
     assert exc.value.details["reason"] == "grants_empty"
 
 
 def test_principal_not_in_grants_is_refused() -> None:
     s = _settings(principal_peer_uid=1234, operator_end_grants={OPERATOR: ["host-a"]})
     with pytest.raises(ChatroomOperatorEndPermissionError) as exc:
-        authorize_principal(s, "google:someone-else@example.com")
+        authorize_principal(s, s.operator_end_grants, "google:someone-else@example.com")
     assert exc.value.details["reason"] == "principal"
-    assert authorize_principal(s, OPERATOR) == ["host-a"]
+    assert authorize_principal(s, s.operator_end_grants, OPERATOR) == ["host-a"]
 
 
 def test_grants_match_principal_exactly() -> None:
     s = _settings(principal_peer_uid=1234, operator_end_grants={OPERATOR: ["host-a"]})
     for near in (OPERATOR.upper(), OPERATOR + " ", "google:operator@example.co"):
         with pytest.raises(ChatroomOperatorEndPermissionError):
-            authorize_principal(s, near)
+            authorize_principal(s, s.operator_end_grants, near)
 
 
 @pytest.mark.parametrize(

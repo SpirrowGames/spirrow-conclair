@@ -202,9 +202,7 @@ class _CodedErrorMixin:
     from the parent class through the MRO walk of the registered handlers.
     """
 
-    def __init__(
-        self, code: str, message: str, *, details: dict[str, Any] | None = None
-    ) -> None:
+    def __init__(self, code: str, message: str, *, details: dict[str, Any] | None = None) -> None:
         super().__init__(message, details={"code": code, **(details or {})})  # type: ignore[call-arg]
         self.error_type = code
 
@@ -250,7 +248,16 @@ class ChatroomOperatorEndNotFoundError(_CodedErrorMixin, ChatroomNotFoundError):
 
 
 class ChatroomOperatorEndStateError(_CodedErrorMixin, ChatroomStateError):
-    """``session_operator_end`` on a row that is not ``source='loop'`` (409 ``not_loop``)."""
+    """``session_operator_end`` refused by the row's state (409).
+
+    ``not_loop`` (not a ``source='loop'`` row); ``quiescence_unverifiable``
+    and ``not_quiescent`` (T-conclair-operator-end-stage2-prereqs), whose
+    ``details.signal`` names the check and, for the ``liveness`` and
+    ``activity`` signals of ``not_quiescent``, ``details.seconds_since`` how
+    long ago the signal was seen (``server_recent_start`` and
+    ``server_listener_unconfirmed`` carry none). Never a
+    principal, an evidence value or an actor name.
+    """
 
 
 class ChatroomOperatorEndUnprocessableError(_CodedErrorMixin, ChatroomUnprocessableError):
@@ -273,9 +280,7 @@ class ChatroomSummonStateError(ChatroomStateError):
     stopped it.
     """
 
-    def __init__(
-        self, code: str, message: str, *, details: dict[str, Any] | None = None
-    ) -> None:
+    def __init__(self, code: str, message: str, *, details: dict[str, Any] | None = None) -> None:
         super().__init__(message, details={"code": code, **(details or {})})
         self.error_type = code
 

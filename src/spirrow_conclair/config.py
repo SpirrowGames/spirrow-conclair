@@ -81,6 +81,13 @@ class Settings(BaseSettings):
     # Non-empty grants also require the startup check in
     # ``principal_app.check_operator_end_startup``.
     operator_end_grants: dict[str, list[str]] = Field(default_factory=dict)
+    # ``<project>/msg-<n>``: the msg that approves the grants above
+    # (T-conclair-operator-end-stage2-prereqs v2.2 Obj-3-4 / Obj-3-5). The
+    # principal app matches the grants it loaded against it at startup
+    # (``services.operator_end_approval``); a mismatch -- or an empty value --
+    # leaves operator_end disabled. Anything but empty or that shape fails
+    # Settings validation.
+    operator_end_approval_msg: str = ""
 
     # --- identity on chatroom calls (T-identity-required-and-auto-read-cursor) ---
     #
@@ -94,6 +101,15 @@ class Settings(BaseSettings):
     # ``warn``: tests/unit/test_identity_registry.py::
     # test_settings_refuse_enforce_until_it_is_implemented.
     identity_enforcement: Literal["warn"] = "warn"
+
+    @field_validator("operator_end_approval_msg")
+    @classmethod
+    def _approval_ref_shape(cls, value: str) -> str:
+        from spirrow_conclair.schemas.operator_end import RULING_RE
+
+        if value and RULING_RE.fullmatch(value) is None:
+            raise ValueError("operator_end_approval_msg must be empty or '<project>/msg-<n>'")
+        return value
 
     @field_validator("operator_end_grants")
     @classmethod
