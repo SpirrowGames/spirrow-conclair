@@ -120,7 +120,12 @@ def _changed(column: str) -> Any:
     return 60 if column == "liveness_interval_s" else "changed"
 
 
-@pytest.mark.parametrize("column", [c for c in FIXED_COLUMNS if c != "source"])
+# ``liveness_interval_s`` on a hook request is refused at validation (422),
+# before the row is consulted: tests/unit/test_operator_end_quiescence.py::
+# test_hook_row_cannot_carry_a_liveness_interval.
+@pytest.mark.parametrize(
+    "column", [c for c in FIXED_COLUMNS if c not in ("source", "liveness_interval_s")]
+)
 def test_every_fixed_column_is_immutable_on_hook_rows(column: str) -> None:
     row = _row(HOOK_BASE)
     with pytest.raises(ChatroomSessionConflictError) as info:

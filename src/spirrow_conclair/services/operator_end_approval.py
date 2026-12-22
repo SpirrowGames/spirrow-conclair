@@ -58,10 +58,12 @@ logger = logging.getLogger(__name__)
 OPERATOR_END_OWNER_ANCHOR: tuple[str, str] | None = None
 
 APPROVED_HOSTS_PREFIX = "APPROVED-HOSTS:"
-_APPROVED_HOSTS_LINE = re.compile(r"^APPROVED-HOSTS:(.*)$", re.MULTILINE)
+_APPROVED_HOSTS_LINE = re.compile(rf"^{re.escape(APPROVED_HOSTS_PREFIX)}(.*)$", re.MULTILINE)
 
 #: The reasons a match can fail, as they appear in the log line.
-MISMATCH_REASONS = ("anchor", "missing", "principal", "hosts")
+#: ``lookup_failed``: reading the anchor or the approval msg raised (the
+#: service still starts, with operator_end disabled).
+MISMATCH_REASONS = ("anchor", "missing", "principal", "hosts", "lookup_failed")
 
 
 @dataclass(frozen=True)
@@ -159,15 +161,23 @@ async def resolve_effective_grants(
     """Read the anchor and the approval msg from this DB and match.
 
     ``anchor_ref`` exists for tests (a ``(project, msg_id)`` or ``None``);
-    production passes nothing and gets ``OPERATOR_END_OWNER_ANCHOR``.
+    production passes nothing and gets ``OPERATOR_END_OWNER_ANCHOR``. An
+    unset, missing or non-``google:`` anchor returns ``anchor`` before the
+    approval msg is read; with no anchor nothing is read at all (pinned by
+    tests/unit/test_operator_end_quiescence.py::test_unset_anchor_reads_nothing).
     """
     grants = settings.operator_end_grants
     if not grants:
         return ApprovalVerdict(False, "grants_empty")
     ref = OPERATOR_END_OWNER_ANCHOR if anchor_ref is _DEFAULT_ANCHOR else anchor_ref
-    anchor = None
-    if isinstance(ref, tuple):
-        anchor = await _record(session, ref[0], ref[1])
+    if not isinstance(ref, tuple):
+        # No anchor: decided without touching the DB (PR #50 gate round 1,
+        # finding 3).
+        return ApprovalVerdict(False, "anchor")
+    anchor = await _record(session, ref[0], ref[1])
+    if anchor is None or not _is_google(anchor.authenticated_principal):
+        # Decided by the anchor alone; the approval msg is not read.
+        return ApprovalVerdict(False, "anchor")
     approval = None
     match = RULING_RE.fullmatch(settings.operator_end_approval_msg)
     if match is not None:

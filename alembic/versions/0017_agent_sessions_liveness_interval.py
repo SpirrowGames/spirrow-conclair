@@ -13,7 +13,9 @@ the work declares N here on ``start``. ``session_operator_end`` closes only
 rows whose value is the contract's N (``LIVENESS_INTERVAL_S``); NULL -- every
 row written before the contract, and every hook row -- is refused as
 ``quiescence_unverifiable`` (fail-closed). The column is write-once like the
-other fixed columns (``services.agent_session.FIXED_COLUMNS``).
+other fixed columns (``services.agent_session.FIXED_COLUMNS``). The CHECK
+keeps it NULL on every hook row: only a ``source='loop'`` row may carry a
+value.
 
 **Rolling back.** ``downgrade()`` drops the column; every row then reads as
 "not under the contract", which ``session_operator_end`` of the previous
@@ -38,7 +40,7 @@ CHECK = "agent_sessions_liveness_interval_check"
 def upgrade() -> None:
     op.add_column(TABLE, sa.Column("liveness_interval_s", sa.SmallInteger, nullable=True))
     op.create_check_constraint(
-        CHECK, TABLE, "liveness_interval_s IS NULL OR liveness_interval_s > 0"
+        CHECK, TABLE, "liveness_interval_s IS NULL OR (source = 'loop' AND liveness_interval_s > 0)"
     )
 
 

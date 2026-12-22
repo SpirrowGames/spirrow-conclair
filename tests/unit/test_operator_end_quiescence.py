@@ -11,10 +11,12 @@ import ast
 import inspect
 import json
 import textwrap
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from spirrow_conclair import principal_app
@@ -25,6 +27,7 @@ from spirrow_conclair.exceptions import (
 )
 from spirrow_conclair.models import AgentSession
 from spirrow_conclair.schemas.agent_session import DeclareAgentSessionRequest
+from spirrow_conclair.services import agent_session as agent_session_svc
 from spirrow_conclair.services import operator_end as svc
 from spirrow_conclair.services import operator_end_approval as approval_svc
 from spirrow_conclair.services.agent_session import FIXED_COLUMNS, plan_declare
@@ -104,6 +107,16 @@ def test_liveness_interval_is_written_on_insert() -> None:
     assert values["liveness_interval_s"] == 300
 
 
+def test_hook_row_cannot_carry_a_liveness_interval() -> None:
+    """Only the loop runner is under the contract; 0017's CHECK backs this
+    (PR #50 gate round 1, finding 4)."""
+    with pytest.raises(ValidationError):
+        DeclareAgentSessionRequest(
+            kind="start", project="p", source="hook", liveness_interval_s=300
+        )
+    assert DeclareAgentSessionRequest(kind="start", project="p", source="hook")
+
+
 @pytest.mark.parametrize("bad", [0, -1, 32768])
 def test_liveness_interval_out_of_range_is_a_422(bad: int) -> None:
     with pytest.raises(ValidationError):
@@ -133,8 +146,26 @@ class _NoDb:
         raise AssertionError(f"the check reached the DB ({name})")
 
 
-async def _check(row: AgentSession, *, now: datetime, uptime: float = 10_000.0) -> None:
-    await svc.check_quiescent(_NoDb(), row, db_now=now, server_uptime_s=uptime)  # type: ignore[arg-type]
+class _ListenerOnly(_NoDb):
+    """Answers the one query step 7c makes (the declaration listener's
+    recorded start) and fails the test on anything else."""
+
+    def __init__(self, started_at: datetime | None) -> None:
+        self.started_at = started_at
+
+    async def scalar(self, _stmt: Any) -> datetime | None:
+        return self.started_at
+
+
+async def _check(
+    row: AgentSession,
+    *,
+    now: datetime,
+    uptime: float = 10_000.0,
+    listener_start: datetime | None = T0 - timedelta(days=1),
+) -> None:
+    session = _ListenerOnly(listener_start)
+    await svc.check_quiescent(session, row, db_now=now, server_uptime_s=uptime)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("interval", [None, 60, 299, 301])
@@ -159,6 +190,30 @@ async def test_recent_server_start_is_not_quiescent(uptime: float) -> None:
     with pytest.raises(ChatroomOperatorEndStateError) as info:
         await _check(_row(), now=T0 + timedelta(seconds=901), uptime=uptime)
     assert info.value.details == {"code": "not_quiescent", "signal": "server_recent_start"}
+
+
+@pytest.mark.parametrize(
+    "listener_start",
+    [None, T0 + timedelta(seconds=1), T0 + timedelta(seconds=901) - timedelta(seconds=900)],
+)
+async def test_recent_declaration_listener_start_is_not_quiescent(
+    listener_start: datetime | None,
+) -> None:
+    """Step 7c also covers the declaration listener, another process (PR #50
+    gate round 1, finding 2): no recorded start, or one at most 3N before
+    ``db_now`` (exactly 900 s included), refuses even with a long uptime."""
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await _check(_row(), now=T0 + timedelta(seconds=901), listener_start=listener_start)
+    assert info.value.details == {"code": "not_quiescent", "signal": "server_recent_start"}
+
+
+async def test_declaration_listener_older_than_3n_passes_7c() -> None:
+    """One microsecond past 3N: 7c passes and the next step (7d) decides."""
+    now = T0 + timedelta(seconds=901)
+    started = now - timedelta(seconds=900, microseconds=1)
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await _check(_row(identity=None), now=now, listener_start=started)
+    assert info.value.details == {"code": "quiescence_unverifiable", "signal": "identity"}
 
 
 async def test_null_identity_is_unverifiable() -> None:
@@ -307,3 +362,114 @@ def test_state_error_details_carry_no_names() -> None:
     assert json.dumps(err.details) == json.dumps(
         {"code": "not_quiescent", "signal": "activity", "seconds_since": 12}
     )
+
+
+# --- PR #50 gate round 1 ------------------------------------------------------
+
+
+async def test_insert_conflict_resamples_the_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Finding 1: when a concurrent writer wins the INSERT, the declaration is
+    decided on a clock read after the row lock, never on the one read before
+    the INSERT waited."""
+    early, late = T0, T0 + timedelta(seconds=1000)
+    clock = iter([early, late])
+    existing = _row(last_declared_at=T0 - timedelta(hours=1))
+    locks = iter([None, existing])
+
+    async def fake_locked(_session: Any, _uuid: str) -> AgentSession | None:
+        return next(locks)
+
+    async def fake_now(_session: Any) -> datetime:
+        return next(clock)
+
+    class _LostInsert:
+        async def scalar(self, _stmt: Any) -> None:
+            return None  # ON CONFLICT DO NOTHING: the other writer won
+
+        async def flush(self) -> None:
+            return None
+
+    monkeypatch.setattr(agent_session_svc, "_locked", fake_locked)
+    monkeypatch.setattr(agent_session_svc, "db_now", fake_now)
+    row = await agent_session_svc.declare(_LostInsert(), "u-1", _req("declare"))  # type: ignore[arg-type]
+    assert row.last_declared_at == late
+
+
+async def test_unset_anchor_reads_nothing() -> None:
+    """Finding 3: with no anchor the verdict is ``anchor`` and the DB is not
+    touched, approval msg configured or not."""
+    s = Settings(
+        database_url=DB,
+        operator_end_grants={OWNER: ["a"]},
+        operator_end_approval_msg="p/msg-9",
+    )
+    verdict = await approval_svc.resolve_effective_grants(_NoDb(), s)  # type: ignore[arg-type]
+    assert (verdict.enabled, verdict.reason, verdict.effective_grants) == (False, "anchor", {})
+    verdict = await approval_svc.resolve_effective_grants(_NoDb(), s, anchor_ref=None)  # type: ignore[arg-type]
+    assert verdict.reason == "anchor"
+
+
+@pytest.mark.parametrize("anchor", [None, ApprovalRecord("msg-1", "tailnet:o", "r")])
+async def test_failed_anchor_skips_the_approval_read(
+    monkeypatch: pytest.MonkeyPatch, anchor: ApprovalRecord | None
+) -> None:
+    """Finding 3: a missing or non-``google:`` anchor decides before the
+    approval msg is read."""
+    reads: list[tuple[str, str]] = []
+
+    async def fake_record(_session: Any, project: str, msg_id: str) -> ApprovalRecord | None:
+        reads.append((project, msg_id))
+        return anchor
+
+    monkeypatch.setattr(approval_svc, "_record", fake_record)
+    s = Settings(
+        database_url=DB,
+        operator_end_grants={OWNER: ["a"]},
+        operator_end_approval_msg="p/msg-9",
+    )
+    verdict = await approval_svc.resolve_effective_grants(
+        object(),  # type: ignore[arg-type]
+        s,
+        anchor_ref=("q", "msg-1"),
+    )
+    assert verdict.reason == "anchor"
+    assert reads == [("q", "msg-1")]
+
+
+async def test_failed_lookup_disables_and_starts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Finding 3: a lookup that raises leaves the effective grants empty and
+    returns (the app still starts)."""
+
+    class _Session:
+        async def __aenter__(self) -> _Session:
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            return None
+
+    async def boom(_session: Any, _settings: Any) -> Any:
+        raise ConnectionError("db down")
+
+    monkeypatch.setattr(principal_app._db, "get_sessionmaker", lambda: _Session)
+    monkeypatch.setattr(principal_app, "resolve_effective_grants", boom)
+    s = Settings(database_url=DB, principal_peer_uid=4242, operator_end_grants={OWNER: ["a"]})
+    app = principal_app.create_principal_app(s)
+    app.state.operator_end_effective_grants = {OWNER: ["a"]}  # must be overwritten
+    verdict = await principal_app.apply_operator_end_approval(app)
+    assert (verdict.enabled, verdict.reason) == (False, "lookup_failed")
+    assert app.state.operator_end_effective_grants == {}
+    assert verdict.log_line() == "operator_end disabled (approval mismatch: lookup_failed)"
+
+
+def test_principal_uptime_starts_at_lifespan_startup() -> None:
+    """Finding 2: the app's clock is unset until its lifespan starts and is
+    set on every startup, so construction time never counts as served time."""
+    s = Settings(database_url=DB, principal_peer_uid=4242)
+    app = principal_app.create_principal_app(s)
+    assert app.state.started_monotonic is None
+    before = time.monotonic()
+    with TestClient(app):
+        first = app.state.started_monotonic
+        assert first is not None and first >= before
+    with TestClient(app):
+        assert app.state.started_monotonic > first

@@ -62,8 +62,9 @@ def _run_migrations(database_url: str) -> Iterator[None]:
     test loops.
     """
     os.environ["DATABASE_URL"] = database_url
-    from alembic import command
     from alembic.config import Config
+
+    from alembic import command
 
     cfg = Config("alembic.ini")
     cfg.set_main_option("sqlalchemy.url", database_url)
@@ -97,7 +98,8 @@ async def _clean_tables(
                 "TRUNCATE actor_read_cursors, chatroom_events, thread_digests, "
                 "messages, threads, project_control, project_control_history, "
                 "project_summon_history, agent_sessions, message_idempotency_keys, "
-                "chatroom_identities, identity_warnings, agent_session_operator_ends "
+                "chatroom_identities, identity_warnings, agent_session_operator_ends, "
+                "listener_starts "
                 "RESTART IDENTITY CASCADE"
             )
         )

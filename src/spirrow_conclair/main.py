@@ -26,7 +26,11 @@ from spirrow_conclair.api import (
 )
 from spirrow_conclair.api.error_handlers import register_error_handlers
 from spirrow_conclair.config import Settings, get_settings
-from spirrow_conclair.db import dispose_db, health_check, init_db
+from spirrow_conclair.db import dispose_db, get_sessionmaker, health_check, init_db
+from spirrow_conclair.services.listener_start import (
+    DECLARATION_LISTENER,
+    record_listener_start,
+)
 from spirrow_conclair.web import router as ui_router
 from spirrow_conclair.web.deps import set_templates
 
@@ -39,9 +43,18 @@ async def lifespan(app: FastAPI):
     settings: Settings = app.state.settings
     init_db(settings)
     try:
+        await _record_declaration_listener_start()
         yield
     finally:
         await dispose_db()
+
+
+async def _record_declaration_listener_start() -> None:
+    """Record this startup for step 7c of operator_end (0018). A failure
+    stops the startup (``services.listener_start``)."""
+    async with get_sessionmaker()() as session:
+        await record_listener_start(session, DECLARATION_LISTENER)
+        await session.commit()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:

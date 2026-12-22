@@ -88,6 +88,7 @@ ProjectPath = Annotated[str, PathParam(min_length=1, max_length=200)]
 ThreadIdPath = Annotated[str, PathParam(min_length=1, max_length=200)]
 SessionUuidPath = Annotated[str, PathParam(min_length=1, max_length=200)]
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Same as ``main.lifespan``; not imported from there because importing
@@ -95,6 +96,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     init_db(app.state.settings)
     try:
         await apply_operator_end_approval(app)
+        # Set on every successful startup, right before serving: the
+        # construction time would count time this app did not serve (PR #50
+        # gate round 1, finding 2).
+        app.state.started_monotonic = time.monotonic()
         yield
     finally:
         await dispose_db()
@@ -105,9 +110,17 @@ async def apply_operator_end_approval(app: FastAPI) -> ApprovalVerdict:
     the result as ``app.state.operator_end_effective_grants`` -- the only
     grants operator_end authorises against (v2.3 Obj-4-3). Logs one line with
     no principal and no host. Pinned by
-    tests/integration/test_api_operator_end.py::test_mismatched_approval_refuses_the_call."""
-    async with _db.get_sessionmaker()() as session:
-        verdict = await resolve_effective_grants(session, app.state.settings)
+    tests/integration/test_api_operator_end.py::test_mismatched_approval_refuses_the_call;
+    a raising lookup leaves the grants empty, pinned by
+    tests/unit/test_operator_end_quiescence.py::test_failed_lookup_disables_and_starts."""
+    try:
+        async with _db.get_sessionmaker()() as session:
+            verdict = await resolve_effective_grants(session, app.state.settings)
+    except Exception:  # noqa: BLE001 - fail closed, keep the write routes up
+        # A failed read disables operator_end; it does not stop the app (PR
+        # #50 gate round 1, finding 3). No exception text: it could carry a
+        # stored value.
+        verdict = ApprovalVerdict(False, "lookup_failed")
     app.state.operator_end_effective_grants = verdict.effective_grants
     logger.info(verdict.log_line())
     return verdict
@@ -234,7 +247,8 @@ async def uds_operator_end(
         settings, request.app.state.operator_end_effective_grants, body.authenticated_principal
     )
     require_checked_listener(request, settings)
-    uptime = time.monotonic() - request.app.state.started_monotonic
+    started = request.app.state.started_monotonic
+    uptime = 0.0 if started is None else time.monotonic() - started
     async with session.begin():
         result, row, audit_id = await operator_end(
             session, cc_session_uuid, body, hosts, server_uptime_s=uptime
@@ -268,7 +282,8 @@ def create_principal_app(settings: Settings | None = None) -> FastAPI:
     # Empty until the lifespan has matched the approval record: an app that
     # never ran it authorises nothing (fail-closed).
     app.state.operator_end_effective_grants = {}
-    app.state.started_monotonic = time.monotonic()
+    # ``None`` until the lifespan has started: step 7c refuses (fail-closed).
+    app.state.started_monotonic = None
     register_error_handlers(app)
     app.include_router(writes)
     app.include_router(relay_router)

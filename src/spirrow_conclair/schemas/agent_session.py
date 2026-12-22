@@ -53,6 +53,7 @@ class DeclareAgentSessionRequest(BaseModel):
     thread_id: str | None = Field(default=None, max_length=200)
     #: The liveness contract's N in seconds (T-conclair-operator-end-stage2-prereqs,
     #: 0017). A fixed column: compared on every declaration like the others.
+    #: ``source='hook'`` with a value is refused (422).
     liveness_interval_s: int | None = Field(default=None, gt=0, le=32767)
     started_at: datetime | None = None
     ended_at: datetime | None = None
@@ -62,6 +63,14 @@ class DeclareAgentSessionRequest(BaseModel):
     def _end_fields_only_on_end(self) -> DeclareAgentSessionRequest:
         if self.kind != "end" and (self.ended_at is not None or self.end_reason is not None):
             raise ValueError("ended_at / end_reason are accepted only when kind='end'")
+        return self
+
+    @model_validator(mode="after")
+    def _liveness_interval_only_on_loop(self) -> DeclareAgentSessionRequest:
+        # Only the loop runner is under the liveness contract; a hook row
+        # always stores NULL (0017's CHECK backs this at the DB).
+        if self.source != "loop" and self.liveness_interval_s is not None:
+            raise ValueError("liveness_interval_s is accepted only when source='loop'")
         return self
 
 

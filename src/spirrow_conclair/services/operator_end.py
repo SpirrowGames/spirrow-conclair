@@ -83,6 +83,7 @@ from spirrow_conclair.models import (
 from spirrow_conclair.schemas.operator_end import RULING_RE, OperatorEndRequest
 from spirrow_conclair.services import agent_session as _agent_session
 from spirrow_conclair.services.agent_session import _locked
+from spirrow_conclair.services.listener_start import DECLARATION_LISTENER, listener_started_at
 
 #: D-3: the prefix of every end_reason this path writes, the same shape as
 #: the 2026-12-09 manual close. The principal is NOT copied here (v2 Obj-5):
@@ -361,15 +362,20 @@ async def check_quiescent(
     7b. ``last_declared_at`` is not more than 3N old on ``db_now`` ->
         ``not_quiescent`` (``signal=liveness``). Every declaration takes the
         same row lock, so none lands between this and the close.
-    7c. this process has served for at most 3N -> ``not_quiescent``
-        (``signal=server_recent_start``): while Conclair was down no
-        declaration could arrive either.
+    7c. the declaration listener (``main.create_app``, another process) has
+        no recorded start, or its last start (0018, database clock) is at
+        most 3N before ``db_now``; or this app has served for at most 3N
+        (``server_uptime_s``, from its lifespan startup) ->
+        ``not_quiescent`` (``signal=server_recent_start``): while the
+        declaration listener was down no declaration could arrive.
     7d. ``identity`` NULL or not in the registry copy (exact match) ->
         ``quiescence_unverifiable`` (``signal=identity``).
     7e. auxiliary, refusal only: an event in the row's project within 3N whose
         actor is the identity, or an unregistered actor with the same
         approximate key -> ``not_quiescent`` (``signal=activity``). Events do
-        not take the row lock, so this is never a reason *to* close.
+        not take the row lock, so this is never a reason *to* close. Events
+        are streamed newest first and the first match stops the read, so the
+        window is never loaded whole under the row lock.
     """
     interval = row.liveness_interval_s
     if interval != LIVENESS_INTERVAL_S:
@@ -380,25 +386,29 @@ async def check_quiescent(
         raise _not_quiescent("liveness", (db_now - row.last_declared_at).total_seconds())
     if server_uptime_s <= window.total_seconds():
         raise _not_quiescent("server_recent_start", None)
+    listener_start = await listener_started_at(session, DECLARATION_LISTENER)
+    if listener_start is None or db_now - listener_start <= window:
+        raise _not_quiescent("server_recent_start", None)
     identity = row.identity
     if identity is None:
         raise _unverifiable("identity", "the row has no identity to check activity against")
     registered = set((await session.scalars(select(ChatroomIdentity.name))).all())
     if identity not in registered:
         raise _unverifiable("identity", "the row's identity is not in the registry copy")
-    actors = (
-        await session.execute(
-            select(ChatroomEvent.actor, ChatroomEvent.timestamp)
-            .where(
-                ChatroomEvent.project == row.project,
-                ChatroomEvent.timestamp > db_now - window,
-            )
-            .order_by(ChatroomEvent.timestamp.desc())
+    events = await session.stream(
+        select(ChatroomEvent.actor, ChatroomEvent.timestamp)
+        .where(
+            ChatroomEvent.project == row.project,
+            ChatroomEvent.timestamp > db_now - window,
         )
-    ).all()
-    for actor, at in actors:
-        if _actor_is_row_identity(actor, identity, registered):
-            raise _not_quiescent("activity", (db_now - at).total_seconds())
+        .order_by(ChatroomEvent.timestamp.desc())
+    )
+    try:
+        async for actor, at in events:
+            if _actor_is_row_identity(actor, identity, registered):
+                raise _not_quiescent("activity", (db_now - at).total_seconds())
+    finally:
+        await events.close()
 
 
 async def _existing_audit_id(session: AsyncSession, uuid: str) -> int | None:

@@ -50,7 +50,7 @@ class AgentSession(Base):
             name="agent_sessions_loop_session_id_check",
         ),
         CheckConstraint(
-            "liveness_interval_s IS NULL OR liveness_interval_s > 0",
+            "liveness_interval_s IS NULL OR (source = 'loop' AND liveness_interval_s > 0)",
             name="agent_sessions_liveness_interval_check",
         ),
         Index("idx_agent_sessions_identity", "identity"),

@@ -43,8 +43,10 @@ Rules, in evaluation order, for an existing row (msg-1320 §2 with msg-1322):
 6. ``last_declared_at = now``.
 
 Clock (v2.1 Obj-2-2, msg-207): ``declare`` takes ``now`` from the database
-(``SELECT clock_timestamp()``) once, after the row lock, for every kind; the
-application clock is not used. ``session_operator_end`` judges staleness
+(``SELECT clock_timestamp()``) after the row lock, for every kind; when a
+missing row's INSERT loses to a concurrent writer, the clock is read again
+once the row lock is held, so a wait on the winner never backdates the
+declaration. The application clock is not used. ``session_operator_end`` judges staleness
 against the same clock under the same lock, so a writer's clock skew cannot
 make a fresh row look stale.
 """
@@ -213,7 +215,8 @@ async def declare(
     """Apply one declaration inside the caller's transaction and return the row.
 
     ``now`` is the database clock read after the first lock attempt (module
-    docstring, "Clock").
+    docstring, "Clock"); when a concurrent insert won, it is read again after
+    the row lock is acquired.
     """
     row = await _locked(session, uuid)
     now = await db_now(session)
@@ -228,8 +231,14 @@ async def declare(
         if inserted is not None:
             assert row is not None
             return row
-        # A concurrent writer created the row first. Decide as an update.
+        # A concurrent writer created the row first. Decide as an update, on
+        # a clock read now that the row lock is held: the INSERT above may
+        # have waited on the winner's transaction for any length of time,
+        # and ``now`` was read before that wait (PR #50 gate round 1,
+        # finding 1; pinned by tests/unit/test_operator_end_quiescence.py::
+        # test_insert_conflict_resamples_the_clock).
         assert row is not None
+        now = await db_now(session)
 
     for column, value in plan_declare(row, req, now).items():
         setattr(row, column, value)

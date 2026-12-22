@@ -177,6 +177,24 @@ async def seeded(client: AsyncClient, session_factory: async_sessionmaker[AsyncS
     assert r.status_code == 201, r.text
     await _backdate(session_factory)
     await _register(session_factory, LOOP["identity"])
+    await _listener_started(session_factory, 3600)
+
+
+async def _listener_started(
+    session_factory: async_sessionmaker[AsyncSession], seconds_ago: float
+) -> None:
+    """Record the declaration listener's start ``seconds_ago`` on the DB
+    clock (0018), standing in for ``main.lifespan``."""
+    async with session_factory() as s:
+        await s.execute(
+            text(
+                "INSERT INTO listener_starts (listener, started_at) VALUES "
+                "('declaration', clock_timestamp() - make_interval(secs => :secs)) "
+                "ON CONFLICT (listener) DO UPDATE SET started_at = EXCLUDED.started_at"
+            ),
+            {"secs": seconds_ago},
+        )
+        await s.commit()
 
 
 async def _call(uds: AsyncClient, uuid: str = UUID, **over: Any) -> Any:
@@ -944,3 +962,109 @@ async def test_unapproved_host_is_a_mismatch(
     )
     _, line = await _run_match({OPERATOR: [HOST, "host-c"]}, approval, caplog)
     assert line == "operator_end disabled (approval mismatch: hosts)"
+
+
+# --- PR #50 gate round 1 ------------------------------------------------------
+
+
+@pytest.mark.parametrize("seconds_ago", [None, 0.0, 600.0])
+async def test_recent_declaration_listener_start_is_not_quiescent(
+    uds: AsyncClient,
+    seeded: None,
+    db_session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+    seconds_ago: float | None,
+) -> None:
+    """Finding 2: step 7c refuses while the declaration listener (another
+    process) has no recorded start or started at most 3N ago, even though the
+    principal app itself has served long enough."""
+    if seconds_ago is None:
+        await db_session.execute(text("DELETE FROM listener_starts"))
+        await db_session.commit()
+    else:
+        await _listener_started(session_factory, seconds_ago)
+    status, error_type, details = _err(await _call(uds))
+    assert (status, error_type, details["signal"]) == (409, "not_quiescent", "server_recent_start")
+    await _assert_untouched(db_session)
+
+
+async def test_declaration_listener_start_is_recorded_on_every_startup(
+    database_url: str, db_session: AsyncSession
+) -> None:
+    """Finding 2: ``main.lifespan`` upserts the start on the DB clock each
+    time it starts, before it serves."""
+    import os
+
+    os.environ["DATABASE_URL"] = database_url
+    from spirrow_conclair.config import get_settings
+    from spirrow_conclair.main import create_app, lifespan
+
+    app = create_app(get_settings())
+    sql = text("SELECT started_at FROM listener_starts WHERE listener = 'declaration'")
+    async with lifespan(app):
+        first = await db_session.scalar(sql)
+    await db_session.commit()
+    assert first is not None
+    async with lifespan(app):
+        second = await db_session.scalar(sql)
+    await db_session.commit()
+    assert second is not None and second > first
+
+
+async def _blocked_on_insert(
+    task: asyncio.Task[Any],
+    session_factory: async_sessionmaker[AsyncSession],
+    holder_pid: int,
+) -> None:
+    """Like ``_blocked``, for a writer waiting in its INSERT into
+    agent_sessions on the first writer's uncommitted row."""
+    sql = text(
+        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+        "AND query ILIKE '%INSERT INTO agent_sessions%' "
+        "AND CAST(:holder AS integer) = ANY(pg_blocking_pids(pid))"
+    )
+    for _ in range(200):
+        assert not task.done(), "the second writer finished without waiting on the insert"
+        async with session_factory() as probe:
+            if (await probe.scalar(sql, {"holder": holder_pid}) or 0) >= 1:
+                return
+        await asyncio.sleep(0.05)
+    raise AssertionError("the second writer never waited on the agent_sessions insert")
+
+
+async def test_losing_first_declaration_reads_the_clock_after_the_wait(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Finding 1: two first declarations for one UUID. The loser waits in its
+    INSERT on the winner's open transaction; its ``last_declared_at`` is read
+    after that wait, so it is not older than the winner's release."""
+    uuid = "u-first-race"
+    async with session_factory() as first:
+        async with first.begin():
+            holder = await _holder_pid(first)
+            await agent_session_svc.declare(
+                first, uuid, DeclareAgentSessionRequest(**{**LOOP, "kind": "start"})
+            )
+            task = asyncio.create_task(
+                client.put(f"/v1/agent_sessions/{uuid}", json={**LOOP, "kind": "declare"})
+            )
+            await _blocked_on_insert(task, session_factory, holder)
+            await asyncio.sleep(1.0)
+            released = await first.scalar(text("SELECT clock_timestamp()"))
+    resp = await task
+    assert resp.status_code == 200, resp.text
+    assert (await _row(db_session, uuid)).last_declared_at >= released
+
+
+async def test_hook_start_with_an_interval_is_a_422(client: AsyncClient) -> None:
+    """Finding 4: a hook row never carries the contract's N."""
+    body = {
+        "kind": "start",
+        "project": LOOP["project"],
+        "source": "hook",
+        "liveness_interval_s": 300,
+    }
+    r = await client.put("/v1/agent_sessions/u-hook-interval", json=body)
+    assert r.status_code == 422, r.text
