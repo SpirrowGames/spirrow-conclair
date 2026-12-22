@@ -387,7 +387,9 @@ async def test_no_row_is_404_with_the_application_code(uds: AsyncClient, seeded:
 async def test_hook_row_is_not_loop(
     client: AsyncClient, uds: AsyncClient, seeded: None, db_session: AsyncSession
 ) -> None:
-    hook = {k: v for k, v in LOOP.items() if k != "mindwire_session_id"} | {"source": "hook"}
+    # A hook row carries neither the loop proof nor the liveness contract.
+    drop = ("mindwire_session_id", "liveness_interval_s")
+    hook = {k: v for k, v in LOOP.items() if k not in drop} | {"source": "hook"}
     r = await client.put("/v1/agent_sessions/h-1", json={**hook, "kind": "start"})
     assert r.status_code == 200
     status, error_type, _ = _err(await _call(uds, uuid="h-1"))
