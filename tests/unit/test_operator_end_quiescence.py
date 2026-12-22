@@ -28,6 +28,7 @@ from spirrow_conclair.exceptions import (
 from spirrow_conclair.models import AgentSession
 from spirrow_conclair.schemas.agent_session import DeclareAgentSessionRequest
 from spirrow_conclair.services import agent_session as agent_session_svc
+from spirrow_conclair.services import listener_start as listener_svc
 from spirrow_conclair.services import operator_end as svc
 from spirrow_conclair.services import operator_end_approval as approval_svc
 from spirrow_conclair.services.agent_session import FIXED_COLUMNS, plan_declare
@@ -148,13 +149,19 @@ class _NoDb:
 
 class _ListenerOnly(_NoDb):
     """Answers the one query step 7c makes (the declaration listener's
-    recorded start) and fails the test on anything else."""
+    availability record) and fails the test on anything else."""
 
-    def __init__(self, started_at: datetime | None) -> None:
-        self.started_at = started_at
+    def __init__(self, started_at: datetime | None, last_seen_at: datetime) -> None:
+        self.record = None if started_at is None else (started_at, last_seen_at)
 
-    async def scalar(self, _stmt: Any) -> datetime | None:
-        return self.started_at
+    async def execute(self, _stmt: Any) -> Any:
+        record = self.record
+
+        class _Result:
+            def first(self) -> Any:
+                return record
+
+        return _Result()
 
 
 async def _check(
@@ -163,8 +170,9 @@ async def _check(
     now: datetime,
     uptime: float = 10_000.0,
     listener_start: datetime | None = T0 - timedelta(days=1),
+    listener_seen_ago: timedelta = timedelta(seconds=10),
 ) -> None:
-    session = _ListenerOnly(listener_start)
+    session = _ListenerOnly(listener_start, now - listener_seen_ago)
     await svc.check_quiescent(session, row, db_now=now, server_uptime_s=uptime)  # type: ignore[arg-type]
 
 
@@ -194,17 +202,44 @@ async def test_recent_server_start_is_not_quiescent(uptime: float) -> None:
 
 @pytest.mark.parametrize(
     "listener_start",
-    [None, T0 + timedelta(seconds=1), T0 + timedelta(seconds=901) - timedelta(seconds=900)],
+    [None, T0 + timedelta(seconds=901), T0 + timedelta(seconds=1)],
 )
 async def test_recent_declaration_listener_start_is_not_quiescent(
     listener_start: datetime | None,
 ) -> None:
     """Step 7c also covers the declaration listener, another process (PR #50
-    gate round 1, finding 2): no recorded start, or one at most 3N before
-    ``db_now`` (exactly 900 s included), refuses even with a long uptime."""
+    gate round 1, finding 2): no record, a window that opened at ``db_now``,
+    or one exactly 3N old refuses even with a long uptime."""
     with pytest.raises(ChatroomOperatorEndStateError) as info:
         await _check(_row(), now=T0 + timedelta(seconds=901), listener_start=listener_start)
     assert info.value.details == {"code": "not_quiescent", "signal": "server_recent_start"}
+
+
+@pytest.mark.parametrize("seen_ago", [timedelta(seconds=90, microseconds=1), timedelta(hours=1)])
+async def test_lost_declaration_listener_is_not_quiescent(seen_ago: timedelta) -> None:
+    """PR #50 gate round 2, finding 1: an old window whose last heartbeat is
+    more than ``AVAILABILITY_GAP_S`` old means the listener is down now, and
+    7c refuses however old the window's start."""
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await _check(
+            _row(),
+            now=T0 + timedelta(seconds=901),
+            listener_start=T0 - timedelta(days=1),
+            listener_seen_ago=seen_ago,
+        )
+    assert info.value.details == {"code": "not_quiescent", "signal": "server_recent_start"}
+
+
+def test_availability_gap_boundary() -> None:
+    """Exactly ``AVAILABILITY_GAP_S`` since the last heartbeat is still
+    available; one microsecond more is not."""
+    gap = timedelta(seconds=listener_svc.AVAILABILITY_GAP_S)
+    eps = timedelta(microseconds=1)
+    rec = listener_svc.ListenerAvailability(T0 - timedelta(hours=1), T0)
+    assert listener_svc.continuously_available_for(rec, T0 + gap) == timedelta(hours=1) + gap
+    assert listener_svc.continuously_available_for(rec, T0 + gap + eps) is None
+    assert listener_svc.continuously_available_for(None, T0) is None
+    assert listener_svc.AVAILABILITY_GAP_S == 3 * listener_svc.HEARTBEAT_INTERVAL_S
 
 
 async def test_declaration_listener_older_than_3n_passes_7c() -> None:

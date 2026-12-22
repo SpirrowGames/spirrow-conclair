@@ -163,7 +163,10 @@ def test_0017_upgrade_downgrade_upgrade(scratch_url: str) -> None:
     assert _column_exists(scratch_url, "agent_sessions", "liveness_interval_s")
 
 
-def test_0017_refuses_a_non_positive_interval(scratch_url: str) -> None:
+@pytest.mark.parametrize("bad", [0, -1])
+def test_0017_refuses_a_non_positive_interval(scratch_url: str, bad: int) -> None:
+    """On an otherwise valid loop row, so only the ``> 0`` term can refuse it
+    (PR #50 gate round 2, finding 3)."""
     cfg = Config("alembic.ini")
     cfg.set_main_option("sqlalchemy.url", scratch_url)
     command.upgrade(cfg, "head")
@@ -172,8 +175,8 @@ def test_0017_refuses_a_non_positive_interval(scratch_url: str) -> None:
             _exec_autocommit(
                 scratch_url,
                 "INSERT INTO agent_sessions (cc_session_uuid, project, source, "
-                "started_at, last_declared_at, liveness_interval_s) "
-                "VALUES ('u', 'p', 'hook', now(), now(), 0)",
+                "mindwire_session_id, started_at, last_declared_at, liveness_interval_s) "
+                f"VALUES ('u-bad', 'p', 'loop', 'ms', now(), now(), {bad})",
             )
         )
 
@@ -213,7 +216,8 @@ def test_0018_upgrade_downgrade_upgrade(scratch_url: str) -> None:
         asyncio.run(
             _exec_autocommit(
                 scratch_url,
-                "INSERT INTO listener_starts (listener, started_at) VALUES ('other', now())",
+                "INSERT INTO listener_starts (listener, started_at, last_seen_at) "
+                "VALUES ('other', now(), now())",
             )
         )
     command.downgrade(cfg, "0017")

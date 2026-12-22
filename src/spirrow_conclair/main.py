@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -29,10 +31,14 @@ from spirrow_conclair.config import Settings, get_settings
 from spirrow_conclair.db import dispose_db, get_sessionmaker, health_check, init_db
 from spirrow_conclair.services.listener_start import (
     DECLARATION_LISTENER,
+    HEARTBEAT_INTERVAL_S,
+    record_listener_heartbeat,
     record_listener_start,
 )
 from spirrow_conclair.web import router as ui_router
 from spirrow_conclair.web.deps import set_templates
+
+logger = logging.getLogger(__name__)
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 STATIC_DIR = Path(__file__).parent / "static"
@@ -42,19 +48,39 @@ STATIC_DIR = Path(__file__).parent / "static"
 async def lifespan(app: FastAPI):
     settings: Settings = app.state.settings
     init_db(settings)
+    heartbeat: asyncio.Task[None] | None = None
     try:
         await _record_declaration_listener_start()
+        heartbeat = asyncio.create_task(_declaration_listener_heartbeat())
         yield
     finally:
+        if heartbeat is not None:
+            heartbeat.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat
         await dispose_db()
 
 
 async def _record_declaration_listener_start() -> None:
-    """Record this startup for step 7c of operator_end (0018). A failure
-    stops the startup (``services.listener_start``)."""
+    """Open this startup's availability window for step 7c of operator_end
+    (0018). A failure stops the startup (``services.listener_start``)."""
     async with get_sessionmaker()() as session:
         await record_listener_start(session, DECLARATION_LISTENER)
         await session.commit()
+
+
+async def _declaration_listener_heartbeat() -> None:
+    """Report availability every ``HEARTBEAT_INTERVAL_S`` while serving. A
+    failed beat is logged and retried; missed beats make step 7c refuse and,
+    past ``AVAILABILITY_GAP_S``, start a new window (fail-closed)."""
+    while True:
+        await asyncio.sleep(HEARTBEAT_INTERVAL_S)
+        try:
+            async with get_sessionmaker()() as session:
+                await record_listener_heartbeat(session, DECLARATION_LISTENER)
+                await session.commit()
+        except Exception:  # noqa: BLE001 - keep beating; the gap is the signal
+            logger.warning("declaration listener heartbeat failed")
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
