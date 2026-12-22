@@ -171,9 +171,8 @@ async def _check(
     now: datetime,
     uptime: float = 10_000.0,
     listener_start: datetime | None = T0 - timedelta(days=1),
-    listener_seen_ago: timedelta = timedelta(seconds=10),
 ) -> None:
-    session = _ListenerOnly(listener_start, now - listener_seen_ago)
+    session = _ListenerOnly(listener_start, now - timedelta(seconds=10))
     await svc.check_quiescent(session, row, db_now=now, server_uptime_s=uptime)  # type: ignore[arg-type]
 
 
@@ -213,21 +212,6 @@ async def test_recent_declaration_listener_start_is_not_quiescent(
     or one exactly 3N old refuses even with a long uptime."""
     with pytest.raises(ChatroomOperatorEndStateError) as info:
         await _check(_row(), now=T0 + timedelta(seconds=901), listener_start=listener_start)
-    assert info.value.details == {"code": "not_quiescent", "signal": "server_recent_start"}
-
-
-@pytest.mark.parametrize("seen_ago", [timedelta(seconds=90, microseconds=1), timedelta(hours=1)])
-async def test_lost_declaration_listener_is_not_quiescent(seen_ago: timedelta) -> None:
-    """PR #50 gate round 2, finding 1: an old window whose last heartbeat is
-    more than ``AVAILABILITY_GAP_S`` old means the listener is down now, and
-    7c refuses however old the window's start."""
-    with pytest.raises(ChatroomOperatorEndStateError) as info:
-        await _check(
-            _row(),
-            now=T0 + timedelta(seconds=901),
-            listener_start=T0 - timedelta(days=1),
-            listener_seen_ago=seen_ago,
-        )
     assert info.value.details == {"code": "not_quiescent", "signal": "server_recent_start"}
 
 

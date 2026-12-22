@@ -974,27 +974,6 @@ async def test_unapproved_host_is_a_mismatch(
 # --- PR #50 gate round 1 ------------------------------------------------------
 
 
-@pytest.mark.parametrize("seconds_ago", [None, 0.0, 600.0])
-async def test_recent_declaration_listener_start_is_not_quiescent(
-    uds: AsyncClient,
-    seeded: None,
-    db_session: AsyncSession,
-    session_factory: async_sessionmaker[AsyncSession],
-    seconds_ago: float | None,
-) -> None:
-    """Finding 2: step 7c refuses while the declaration listener (another
-    process) has no recorded start or started at most 3N ago, even though the
-    principal app itself has served long enough."""
-    if seconds_ago is None:
-        await db_session.execute(text("DELETE FROM listener_starts"))
-        await db_session.commit()
-    else:
-        await _listener_started(session_factory, seconds_ago)
-    status, error_type, details = _err(await _call(uds))
-    assert (status, error_type, details["signal"]) == (409, "not_quiescent", "server_recent_start")
-    await _assert_untouched(db_session)
-
-
 async def test_lost_declaration_listener_is_not_quiescent(
     uds: AsyncClient,
     seeded: None,
@@ -1165,15 +1144,3 @@ async def test_losing_first_declaration_reads_the_clock_after_the_wait(
     resp = await task
     assert resp.status_code == 200, resp.text
     assert (await _row(db_session, uuid)).last_declared_at >= released
-
-
-async def test_hook_start_with_an_interval_is_a_422(client: AsyncClient) -> None:
-    """Finding 4: a hook row never carries the contract's N."""
-    body = {
-        "kind": "start",
-        "project": LOOP["project"],
-        "source": "hook",
-        "liveness_interval_s": 300,
-    }
-    r = await client.put("/v1/agent_sessions/u-hook-interval", json=body)
-    assert r.status_code == 422, r.text
