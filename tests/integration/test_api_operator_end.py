@@ -1003,7 +1003,7 @@ async def _listener_row(db: AsyncSession) -> tuple[Any, Any]:
     return found[0], found[1]
 
 
-@pytest.mark.parametrize(("seen_ago", "restarts"), [(30.0, False), (120.0, True)])
+@pytest.mark.parametrize(("seen_ago", "restarts"), [(30.0, False), (75.0, True)])
 async def test_heartbeat_restarts_the_window_only_after_a_gap(
     db_session: AsyncSession,
     session_factory: async_sessionmaker[AsyncSession],
@@ -1011,7 +1011,9 @@ async def test_heartbeat_restarts_the_window_only_after_a_gap(
     restarts: bool,
 ) -> None:
     """Round 2, finding 1: a heartbeat keeps the window across a short pause
-    and opens a new one after a gap longer than ``AVAILABILITY_GAP_S``."""
+    and opens a new one after a gap longer than ``AVAILABILITY_GAP_S``.
+    Round 4, finding 1: 75 s is a successful write delayed past the 60 s
+    beat."""
     from spirrow_conclair.services.listener_start import (
         DECLARATION_LISTENER,
         record_listener_heartbeat,

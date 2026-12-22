@@ -10,8 +10,8 @@ Step 7c of ``session_operator_end`` reads the record through
 ``listener_availability`` and treats the listener as continuously available
 since ``started_at`` only while ``last_seen_at`` is at most
 ``AVAILABILITY_GAP_S`` old. A heartbeat that finds a gap longer than that
-starts a new window. ``main`` also starts a new window after a failed beat,
-a late beat or a failed declaration request, so short outages do not add up
+starts a new window. ``main`` also starts a new window after a failed beat
+or a failed declaration request, so short outages do not add up
 inside one window (PR #50 gate round 3). An outage that fails neither a
 beat nor a declaration request reaching this listener goes unseen; it
 refused no declaration that reached it.
@@ -34,8 +34,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from spirrow_conclair.models.listener_start import DECLARATION_LISTENER, ListenerStart
 
 HEARTBEAT_INTERVAL_S = 30
-#: A heartbeat older than this means the listener is not available.
-AVAILABILITY_GAP_S = 3 * HEARTBEAT_INTERVAL_S
+#: A heartbeat older than this means the listener is not available, and a
+#: committed heartbeat this long after the previous one -- a missed or
+#: delayed beat, wherever the delay was -- opens a new window (PR #50 gate
+#: round 4, finding 1; pinned by tests/integration/test_api_operator_end.py::
+#: test_heartbeat_restarts_the_window_only_after_a_gap).
+AVAILABILITY_GAP_S = HEARTBEAT_INTERVAL_S * 3 // 2
 
 
 @dataclass(frozen=True)

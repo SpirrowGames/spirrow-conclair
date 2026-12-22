@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -74,27 +73,20 @@ async def _write_listener(write: Callable[[AsyncSession, str], Awaitable[None]])
         await session.commit()
 
 
-#: The heartbeat's clock; a module name so a test can stall it without
-#: stalling the event loop's own ``time.monotonic``.
-_clock = time.monotonic
-
-
 async def _declaration_listener_heartbeat(app: FastAPI) -> None:
     """Report availability every ``HEARTBEAT_INTERVAL_S`` while serving.
 
     The window is broken -- the next committed write opens a new one with
-    ``record_listener_start`` -- after a failed beat, a beat later than
-    1.5 intervals after the last committed one, or a failed declaration
-    request (``app.state.declaration_failed``, set by the middleware in
+    ``record_listener_start`` -- after a failed beat or commit, or a failed
+    declaration request (``app.state.declaration_failed``, set by the middleware in
     ``create_app``). Pinned by tests/unit/test_operator_end_quiescence.py::
     test_heartbeat_breaks_the_window_after_a_failure (PR #50 gate round 3).
+    A late beat, however it was delayed, is caught by the database gap check
+    in ``record_listener_heartbeat`` (PR #50 gate round 4, finding 1).
     """
-    last_ok = _clock()
     broken = False
     while True:
         await asyncio.sleep(HEARTBEAT_INTERVAL_S)
-        if _clock() - last_ok > 1.5 * HEARTBEAT_INTERVAL_S:
-            broken = True
         if app.state.declaration_failed:
             app.state.declaration_failed = False
             broken = True
@@ -105,7 +97,6 @@ async def _declaration_listener_heartbeat(app: FastAPI) -> None:
             logger.warning("declaration listener heartbeat failed")
         else:
             broken = False
-            last_ok = _clock()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:

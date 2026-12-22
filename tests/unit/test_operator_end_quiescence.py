@@ -224,7 +224,8 @@ def test_availability_gap_boundary() -> None:
     assert listener_svc.continuously_available_for(rec, T0 + gap) == timedelta(hours=1) + gap
     assert listener_svc.continuously_available_for(rec, T0 + gap + eps) is None
     assert listener_svc.continuously_available_for(None, T0) is None
-    assert listener_svc.AVAILABILITY_GAP_S == 3 * listener_svc.HEARTBEAT_INTERVAL_S
+    # Round 4, finding 1: a beat missed or delayed past 1.5 intervals.
+    assert listener_svc.AVAILABILITY_GAP_S == 45
 
 
 async def test_declaration_listener_older_than_3n_passes_7c() -> None:
@@ -507,38 +508,46 @@ def _main(monkeypatch: pytest.MonkeyPatch) -> Any:
     return main
 
 
-class _FakeSession:
-    async def __aenter__(self) -> _FakeSession:
-        return self
-
-    async def __aexit__(self, *_exc: Any) -> None:
-        return None
-
-    async def commit(self) -> None:
-        return None
-
-
-def _fake_writes(monkeypatch: pytest.MonkeyPatch, fail: set[int]) -> list[str]:
-    """Record each listener write as ``start``/``beat``; write number ``n``
-    in ``fail`` raises."""
+def _fake_writes(
+    monkeypatch: pytest.MonkeyPatch, fail: set[int], fail_commit: set[int] | None = None
+) -> list[str]:
+    """Return the *committed* listener writes (``start``/``beat``). Write
+    number ``n`` in ``fail`` raises; commit number ``n`` in ``fail_commit``
+    raises and its write is lost."""
     main = _main(monkeypatch)
-    writes: list[str] = []
+    committed: list[str] = []
+    counts = {"write": 0, "commit": 0}
+
+    class _Session:
+        def __init__(self) -> None:
+            self.pending: list[str] = []
+
+        async def __aenter__(self) -> Any:
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            return None
+
+        async def commit(self) -> None:
+            counts["commit"] += 1
+            if counts["commit"] in (fail_commit or set()):
+                raise ConnectionError("commit lost")
+            committed.extend(self.pending)
 
     def writer(kind: str) -> Any:
-        async def write(_session: Any, _listener: str) -> None:
-            writes.append(kind)
-            if len(writes) in fail:
+        async def write(session: Any, _listener: str) -> None:
+            counts["write"] += 1
+            if counts["write"] in fail:
                 raise ConnectionError("db down")
+            session.pending.append(kind)
 
         return write
 
-    monkeypatch.setattr(main, "get_sessionmaker", lambda: _FakeSession)
+    monkeypatch.setattr(main, "get_sessionmaker", lambda: _Session)
     monkeypatch.setattr(main, "record_listener_start", writer("start"))
     monkeypatch.setattr(main, "record_listener_heartbeat", writer("beat"))
     monkeypatch.setattr(main, "HEARTBEAT_INTERVAL_S", 0.02)
-    # A frozen heartbeat clock: no beat is "late" unless a test moves it.
-    monkeypatch.setattr(main, "_clock", lambda: 0.0)
-    return writes
+    return committed
 
 
 async def _until(cond: Any) -> None:
@@ -562,7 +571,21 @@ async def test_heartbeat_breaks_the_window_after_a_failure(
         await _until(lambda: len(writes) >= 6)
         task = app.state.listener_heartbeat
     assert task.done()
-    assert writes[:5] == ["start", "beat", "beat", "start", "beat"]
+    # Write 3 raised, so nothing of it was committed.
+    assert writes[:4] == ["start", "beat", "start", "beat"]
+
+
+async def test_lost_commit_makes_the_recovery_a_committed_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 4, finding 3: a heartbeat whose commit fails is not committed,
+    and the next committed write is a new window before beats resume."""
+    main = _main(monkeypatch)
+    writes = _fake_writes(monkeypatch, fail=set(), fail_commit={3})
+    app = main.create_app(Settings(database_url=DB))
+    async with main.lifespan(app):
+        await _until(lambda: len(writes) >= 4)
+    assert writes[:4] == ["start", "beat", "start", "beat"]
 
 
 async def test_failed_declaration_breaks_the_window(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -577,20 +600,6 @@ async def test_failed_declaration_breaks_the_window(monkeypatch: pytest.MonkeyPa
         assert app.state.declaration_failed is False
     i = writes.index("start", 2)
     assert writes[i + 1 :] == ["beat"] * len(writes[i + 1 :])
-
-
-async def test_late_beat_breaks_the_window(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A beat later than 1.5 intervals after the last committed one (the
-    loop was stalled) opens a new window."""
-    main = _main(monkeypatch)
-    writes = _fake_writes(monkeypatch, fail=set())
-    clock = [0.0]
-    monkeypatch.setattr(main, "_clock", lambda: clock[0])
-    app = main.create_app(Settings(database_url=DB))
-    async with main.lifespan(app):
-        await _until(lambda: len(writes) >= 2)
-        clock[0] += 10.0
-        await _until(lambda: "start" in writes[1:])
 
 
 def test_declaration_5xx_sets_the_flag(monkeypatch: pytest.MonkeyPatch) -> None:
