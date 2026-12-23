@@ -1282,3 +1282,39 @@ async def test_losing_first_declaration_reads_the_clock_after_the_wait(
     resp = await task
     assert resp.status_code == 200, resp.text
     assert (await _row(db_session, uuid)).last_declared_at >= released
+
+
+async def test_declaration_failing_after_the_confirmation_then_retry_is_already_ended(
+    client: AsyncClient,
+    uds: AsyncClient,
+    seeded: None,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Design v2.5 Obj-5-2, failure race: a declaration that returns 500
+    after step 7c's confirmation does not stop the close (it is after the
+    decision point); the close commits, and the runner's retry gets
+    ``already_ended``."""
+    from spirrow_conclair.api import agent_sessions as agent_sessions_api
+    from spirrow_conclair.exceptions import ChatroomDBError
+
+    real_confirm = operator_end_svc.confirm_declaration_listener
+    real_declare = agent_sessions_api.declare
+
+    async def failing_declare(*_a: Any, **_k: Any) -> Any:
+        raise ChatroomDBError("db down")
+
+    async def confirm_then_fail(session: AsyncSession, **kw: Any) -> Any:
+        confirmation = await real_confirm(session, **kw)
+        monkeypatch.setattr(agent_sessions_api, "declare", failing_declare)
+        r = await client.put(f"/v1/agent_sessions/{UUID}", json={**LOOP, "kind": "declare"})
+        assert r.status_code == 500, r.text
+        monkeypatch.setattr(agent_sessions_api, "declare", real_declare)
+        return confirmation
+
+    monkeypatch.setattr(operator_end_svc, "confirm_declaration_listener", confirm_then_fail)
+    resp = await _call(uds)
+    assert resp.json()["result"] == "ended", resp.text
+    r = await client.put(f"/v1/agent_sessions/{UUID}", json={**LOOP, "kind": "declare"})
+    assert r.status_code == 409
+    assert r.json()["details"] == {"field": "ended_at", "reason": "already_ended"}
