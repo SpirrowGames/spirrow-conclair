@@ -83,6 +83,11 @@ from spirrow_conclair.models import (
 from spirrow_conclair.schemas.operator_end import RULING_RE, OperatorEndRequest
 from spirrow_conclair.services import agent_session as _agent_session
 from spirrow_conclair.services.agent_session import _locked
+from spirrow_conclair.services.listener_start import (
+    DECLARATION_LISTENER,
+    continuously_available_for,
+    listener_availability,
+)
 
 #: D-3: the prefix of every end_reason this path writes, the same shape as
 #: the 2026-12-09 manual close. The principal is NOT copied here (v2 Obj-5):
@@ -347,22 +352,6 @@ def _actor_is_row_identity(actor: str, identity: str, registered: set[str]) -> b
     return _approx_key(actor) == _approx_key(identity)
 
 
-async def check_declaration_listener(
-    session: AsyncSession, *, db_now: datetime, window: timedelta
-) -> None:
-    """Step 7c's declaration-listener check: a stub that always refuses
-    (``not_quiescent``, ``signal=server_listener_unconfirmed``).
-
-    The declaration listener is another process; while it was down no
-    declaration could land, so a stale row does not show a stopped runner.
-    Until the availability check (design v2.5, a separate PR) replaces this
-    stub, no close passes step 7c. Pinned by
-    tests/unit/test_operator_end_quiescence.py::test_declaration_listener_stub_always_refuses.
-    """
-    del session, db_now, window
-    raise _not_quiescent("server_listener_unconfirmed", None)
-
-
 async def check_quiescent(
     session: AsyncSession,
     row: AgentSession,
@@ -377,9 +366,14 @@ async def check_quiescent(
     7b. ``last_declared_at`` is not more than 3N old on ``db_now`` ->
         ``not_quiescent`` (``signal=liveness``). Every declaration takes the
         same row lock, so none lands between this and the close.
-    7c. this app has served for at most 3N (``server_uptime_s``, from its
-        lifespan startup) -> ``not_quiescent`` (``signal=server_recent_start``);
-        then ``check_declaration_listener`` (see there).
+    7c. the declaration listener (``main.create_app``, another process) is
+        not available now (no record, or its last heartbeat is more than
+        ``AVAILABILITY_GAP_S`` old on ``db_now``), or has been continuously
+        available for at most 3N (0018, ``services.listener_start``); or
+        this app has served for at most 3N (``server_uptime_s``, from its
+        lifespan startup) -> ``not_quiescent``
+        (``signal=server_recent_start``): while the declaration listener
+        was down no declaration could arrive.
     7d. ``identity`` NULL or not in the registry copy (exact match) ->
         ``quiescence_unverifiable`` (``signal=identity``).
     7e. auxiliary, refusal only: an event in the row's project within 3N whose
@@ -398,7 +392,11 @@ async def check_quiescent(
         raise _not_quiescent("liveness", (db_now - row.last_declared_at).total_seconds())
     if server_uptime_s <= window.total_seconds():
         raise _not_quiescent("server_recent_start", None)
-    await check_declaration_listener(session, db_now=db_now, window=window)
+    available = continuously_available_for(
+        await listener_availability(session, DECLARATION_LISTENER), db_now
+    )
+    if available is None or available <= window:
+        raise _not_quiescent("server_recent_start", None)
     identity = row.identity
     if identity is None:
         raise _unverifiable("identity", "the row has no identity to check activity against")

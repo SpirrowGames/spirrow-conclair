@@ -254,8 +254,7 @@ class ChatroomOperatorEndStateError(_CodedErrorMixin, ChatroomStateError):
     and ``not_quiescent`` (T-conclair-operator-end-stage2-prereqs), whose
     ``details.signal`` names the check and, for the ``liveness`` and
     ``activity`` signals of ``not_quiescent``, ``details.seconds_since`` how
-    long ago the signal was seen (``server_recent_start`` and
-    ``server_listener_unconfirmed`` carry none). Never a
+    long ago the signal was seen (``server_recent_start`` carries none). Never a
     principal, an evidence value or an actor name.
     """
 

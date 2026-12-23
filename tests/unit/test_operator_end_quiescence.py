@@ -8,6 +8,7 @@ tests/integration/test_api_operator_end.py.
 from __future__ import annotations
 
 import ast
+import asyncio
 import inspect
 import json
 import textwrap
@@ -28,6 +29,7 @@ from spirrow_conclair.exceptions import (
 from spirrow_conclair.models import AgentSession
 from spirrow_conclair.schemas.agent_session import DeclareAgentSessionRequest
 from spirrow_conclair.services import agent_session as agent_session_svc
+from spirrow_conclair.services import listener_start as listener_svc
 from spirrow_conclair.services import operator_end as svc
 from spirrow_conclair.services import operator_end_approval as approval_svc
 from spirrow_conclair.services.agent_session import FIXED_COLUMNS, plan_declare
@@ -146,17 +148,21 @@ class _NoDb:
         raise AssertionError(f"the check reached the DB ({name})")
 
 
-_LISTENER_STUB = svc.check_declaration_listener
+class _ListenerOnly(_NoDb):
+    """Answers the one query step 7c makes (the declaration listener's
+    availability record) and fails the test on anything else."""
 
+    def __init__(self, started_at: datetime | None, last_seen_at: datetime) -> None:
+        self.record = None if started_at is None else (started_at, last_seen_at)
 
-@pytest.fixture(autouse=True)
-def _listener_confirmed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Let the other steps be reached past the always-refusing 7c stub."""
+    async def execute(self, _stmt: Any) -> Any:
+        record = self.record
 
-    async def ok(*_a: Any, **_k: Any) -> None:
-        return None
+        class _Result:
+            def first(self) -> Any:
+                return record
 
-    monkeypatch.setattr(svc, "check_declaration_listener", ok)
+        return _Result()
 
 
 async def _check(
@@ -164,8 +170,10 @@ async def _check(
     *,
     now: datetime,
     uptime: float = 10_000.0,
+    listener_start: datetime | None = T0 - timedelta(days=1),
 ) -> None:
-    await svc.check_quiescent(_NoDb(), row, db_now=now, server_uptime_s=uptime)  # type: ignore[arg-type]
+    session = _ListenerOnly(listener_start, now - timedelta(seconds=10))
+    await svc.check_quiescent(session, row, db_now=now, server_uptime_s=uptime)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("interval", [None, 60, 299, 301])
@@ -192,13 +200,41 @@ async def test_recent_server_start_is_not_quiescent(uptime: float) -> None:
     assert info.value.details == {"code": "not_quiescent", "signal": "server_recent_start"}
 
 
-async def test_declaration_listener_stub_always_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Step 7c's declaration-listener check refuses every close, without
-    reading the DB, until the availability check (design v2.5) lands."""
-    monkeypatch.setattr(svc, "check_declaration_listener", _LISTENER_STUB)
+@pytest.mark.parametrize(
+    "listener_start",
+    [None, T0 + timedelta(seconds=901), T0 + timedelta(seconds=1)],
+)
+async def test_recent_declaration_listener_start_is_not_quiescent(
+    listener_start: datetime | None,
+) -> None:
+    """Step 7c also covers the declaration listener, another process (PR #50
+    gate round 1, finding 2): no record, a window that opened at ``db_now``,
+    or one exactly 3N old refuses even with a long uptime."""
     with pytest.raises(ChatroomOperatorEndStateError) as info:
-        await _check(_row(identity=None), now=T0 + timedelta(days=30))
-    assert info.value.details == {"code": "not_quiescent", "signal": "server_listener_unconfirmed"}
+        await _check(_row(), now=T0 + timedelta(seconds=901), listener_start=listener_start)
+    assert info.value.details == {"code": "not_quiescent", "signal": "server_recent_start"}
+
+
+def test_availability_gap_boundary() -> None:
+    """Exactly ``AVAILABILITY_GAP_S`` since the last heartbeat is still
+    available; one microsecond more is not."""
+    gap = timedelta(seconds=listener_svc.AVAILABILITY_GAP_S)
+    eps = timedelta(microseconds=1)
+    rec = listener_svc.ListenerAvailability(T0 - timedelta(hours=1), T0)
+    assert listener_svc.continuously_available_for(rec, T0 + gap) == timedelta(hours=1) + gap
+    assert listener_svc.continuously_available_for(rec, T0 + gap + eps) is None
+    assert listener_svc.continuously_available_for(None, T0) is None
+    # Round 4, finding 1: a beat missed or delayed past 1.5 intervals.
+    assert listener_svc.AVAILABILITY_GAP_S == 45
+
+
+async def test_declaration_listener_older_than_3n_passes_7c() -> None:
+    """One microsecond past 3N: 7c passes and the next step (7d) decides."""
+    now = T0 + timedelta(seconds=901)
+    started = now - timedelta(seconds=900, microseconds=1)
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await _check(_row(identity=None), now=now, listener_start=started)
+    assert info.value.details == {"code": "quiescence_unverifiable", "signal": "identity"}
 
 
 async def test_null_identity_is_unverifiable() -> None:
@@ -458,3 +494,124 @@ def test_principal_uptime_starts_at_lifespan_startup() -> None:
         assert first is not None and first >= before
     with TestClient(app):
         assert app.state.started_monotonic > first
+
+
+# --- PR #50 gate round 3: the heartbeat in main.lifespan -------------------
+
+
+def _main(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """``spirrow_conclair.main`` builds an app at import time, which reads
+    ``DATABASE_URL``."""
+    monkeypatch.setenv("DATABASE_URL", DB)
+    from spirrow_conclair import main
+
+    return main
+
+
+def _fake_writes(
+    monkeypatch: pytest.MonkeyPatch, fail: set[int], fail_commit: set[int] | None = None
+) -> list[str]:
+    """Return the *committed* listener writes (``start``/``beat``). Write
+    number ``n`` in ``fail`` raises; commit number ``n`` in ``fail_commit``
+    raises and its write is lost."""
+    main = _main(monkeypatch)
+    committed: list[str] = []
+    counts = {"write": 0, "commit": 0}
+
+    class _Session:
+        def __init__(self) -> None:
+            self.pending: list[str] = []
+
+        async def __aenter__(self) -> Any:
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            return None
+
+        async def commit(self) -> None:
+            counts["commit"] += 1
+            if counts["commit"] in (fail_commit or set()):
+                raise ConnectionError("commit lost")
+            committed.extend(self.pending)
+
+    def writer(kind: str) -> Any:
+        async def write(session: Any, _listener: str) -> None:
+            counts["write"] += 1
+            if counts["write"] in fail:
+                raise ConnectionError("db down")
+            session.pending.append(kind)
+
+        return write
+
+    monkeypatch.setattr(main, "get_sessionmaker", lambda: _Session)
+    monkeypatch.setattr(main, "record_listener_start", writer("start"))
+    monkeypatch.setattr(main, "record_listener_heartbeat", writer("beat"))
+    monkeypatch.setattr(main, "HEARTBEAT_INTERVAL_S", 0.02)
+    return committed
+
+
+async def _until(cond: Any) -> None:
+    for _ in range(500):
+        if cond():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition never held")
+
+
+async def test_heartbeat_breaks_the_window_after_a_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real lifespan beats while serving; a failed beat makes the next
+    committed write a new window (``start``), then beats resume; the task
+    is gone when the lifespan exits."""
+    main = _main(monkeypatch)
+    writes = _fake_writes(monkeypatch, fail={3})
+    app = main.create_app(Settings(database_url=DB))
+    async with main.lifespan(app):
+        await _until(lambda: len(writes) >= 6)
+        task = app.state.listener_heartbeat
+    assert task.done()
+    # Write 3 raised, so nothing of it was committed.
+    assert writes[:4] == ["start", "beat", "start", "beat"]
+
+
+async def test_lost_commit_makes_the_recovery_a_committed_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 4, finding 3: a heartbeat whose commit fails is not committed,
+    and the next committed write is a new window before beats resume."""
+    main = _main(monkeypatch)
+    writes = _fake_writes(monkeypatch, fail=set(), fail_commit={3})
+    app = main.create_app(Settings(database_url=DB))
+    async with main.lifespan(app):
+        await _until(lambda: len(writes) >= 4)
+    assert writes[:4] == ["start", "beat", "start", "beat"]
+
+
+async def test_failed_declaration_breaks_the_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 5xx on a declaration request sets the flag the heartbeat consumes."""
+    main = _main(monkeypatch)
+    writes = _fake_writes(monkeypatch, fail=set())
+    app = main.create_app(Settings(database_url=DB))
+    async with main.lifespan(app):
+        await _until(lambda: len(writes) >= 2)
+        app.state.declaration_failed = True
+        await _until(lambda: "start" in writes[2:])
+        assert app.state.declaration_failed is False
+    i = writes.index("start", 2)
+    assert writes[i + 1 :] == ["beat"] * len(writes[i + 1 :])
+
+
+def test_declaration_5xx_sets_the_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No DB initialised: the declaration route fails with 500, and the
+    middleware marks it; a GET does not."""
+    main = _main(monkeypatch)
+    app = main.create_app(Settings(database_url=DB))
+    client = TestClient(app, raise_server_exceptions=False)
+    client.get("/v1/agent_sessions?project=p")
+    assert app.state.declaration_failed is False
+    r = client.put(
+        "/v1/agent_sessions/u-1", json={"kind": "start", "project": "p", "source": "hook"}
+    )
+    assert r.status_code >= 500
+    assert app.state.declaration_failed is True
