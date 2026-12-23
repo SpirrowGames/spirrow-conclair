@@ -152,8 +152,17 @@ class _ListenerOnly(_NoDb):
     """Answers the one query step 7c makes (the declaration listener's
     availability record) and fails the test on anything else."""
 
-    def __init__(self, started_at: datetime | None, last_seen_at: datetime) -> None:
+    def __init__(
+        self, started_at: datetime | None, last_seen_at: datetime, observed_at: datetime
+    ) -> None:
         self.record = None if started_at is None else (started_at, last_seen_at, "w")
+        # The observation clock is its own value, not the heartbeat's time
+        # (PR #53 gate round 1 advisory), as in ``_Record``.
+        self.now = observed_at
+
+    async def scalar(self, _stmt: Any) -> Any:
+        # The DB clock check_quiescent reads after the listener record.
+        return self.now
 
     async def execute(self, _stmt: Any) -> Any:
         record = self.record
@@ -171,15 +180,17 @@ async def _check(
     now: datetime,
     uptime: float = 10_000.0,
     listener_start: datetime | None = T0 - timedelta(days=1),
+    observed_at: datetime | None = None,
 ) -> None:
     # The decision point (u1's DB time) is ``now``; u2 is the record itself.
-    session = _ListenerOnly(listener_start, now)
+    # ``observed_at`` is the DB clock after the locked read (default ``now``).
+    session = _ListenerOnly(listener_start, now, now if observed_at is None else observed_at)
     u2 = listener_svc.ListenerAvailability(
         listener_start if listener_start is not None else now, now, "w"
     )
     confirmation = svc.ListenerConfirmation(u2, u2)
     await svc.check_quiescent(  # type: ignore[arg-type]
-        session, row, db_now=now, server_uptime_s=uptime, confirmation=confirmation
+        session, row, server_uptime_s=uptime, confirmation=confirmation
     )
 
 
@@ -786,10 +797,20 @@ def _conf(u1_at: datetime, started: datetime) -> Any:
 
 
 class _Record(_NoDb):
-    def __init__(self, record: Any) -> None:
+    """Answers the locked listener read with ``record`` and the DB clock read
+    after it with ``now``, logging the order of the two."""
+
+    def __init__(self, record: Any, now: datetime) -> None:
         self.record = record
+        self.now = now
+        self.calls: list[str] = []
+
+    async def scalar(self, _stmt: Any) -> Any:
+        self.calls.append("clock")
+        return self.now
 
     async def execute(self, _stmt: Any) -> Any:
+        self.calls.append("listener")
         record = self.record
 
         class _Result:
@@ -805,12 +826,11 @@ async def test_liveness_is_judged_at_u1_not_at_the_locked_check() -> None:
     declared = T0
     u1_at = declared + timedelta(seconds=899)
     conf = _conf(u1_at, T0 - timedelta(days=1))
-    session = _Record((conf.u2.started_at, conf.u2.last_seen_at, "w"))
+    session = _Record((conf.u2.started_at, conf.u2.last_seen_at, "w"), declared + timedelta(seconds=903))
     with pytest.raises(ChatroomOperatorEndStateError) as info:
         await svc.check_quiescent(  # type: ignore[arg-type]
             session,
             _row(last_declared_at=declared),
-            db_now=declared + timedelta(seconds=903),
             server_uptime_s=10_000.0,
             confirmation=conf,
         )
@@ -822,12 +842,11 @@ async def test_locked_check_more_than_gap_after_u1_is_refused() -> None:
     check, so a delayed u2 write plus a lock wait cannot stretch it."""
     u1_at = T0 + timedelta(hours=1)
     conf = _conf(u1_at, T0 - timedelta(days=1))
-    session = _Record((conf.u2.started_at, conf.u2.last_seen_at, "w"))
+    session = _Record((conf.u2.started_at, conf.u2.last_seen_at, "w"), u1_at + timedelta(seconds=listener_svc.AVAILABILITY_GAP_S + 1))
     with pytest.raises(ChatroomOperatorEndStateError) as info:
         await svc.check_quiescent(  # type: ignore[arg-type]
             session,
             _row(last_declared_at=T0 - timedelta(days=1)),
-            db_now=u1_at + timedelta(seconds=listener_svc.AVAILABILITY_GAP_S + 1),
             server_uptime_s=10_000.0,
             confirmation=conf,
         )
@@ -837,13 +856,92 @@ async def test_locked_check_more_than_gap_after_u1_is_refused() -> None:
 async def test_locked_check_refuses_a_window_changed_since_u2() -> None:
     u1_at = T0 + timedelta(hours=1)
     conf = _conf(u1_at, T0 - timedelta(days=1))
-    session = _Record((u1_at + timedelta(seconds=11), u1_at + timedelta(seconds=11), "w"))
+    session = _Record((u1_at + timedelta(seconds=11), u1_at + timedelta(seconds=11), "w"), u1_at + timedelta(seconds=12))
     with pytest.raises(ChatroomOperatorEndStateError) as info:
         await svc.check_quiescent(  # type: ignore[arg-type]
             session,
             _row(last_declared_at=T0 - timedelta(days=1)),
-            db_now=u1_at + timedelta(seconds=12),
             server_uptime_s=10_000.0,
             confirmation=conf,
         )
     assert info.value.details["signal"] == "server_listener_unconfirmed"
+
+
+# --- PR #52 gate round 1 ------------------------------------------------------
+
+
+async def test_locked_check_reads_the_clock_after_the_listener_record() -> None:
+    """Finding 1: u1 at 0 s and u2 at 10 s; the listener then stops and the
+    locked read stalls until 31 s, while the DB still holds u2. The freshness
+    checks run on the clock read after that record, so the close is refused."""
+    u1_at = T0 + timedelta(hours=1)
+    conf = _conf(u1_at, T0 - timedelta(days=1))
+    session = _Record(
+        (conf.u2.started_at, conf.u2.last_seen_at, "w"), u1_at + timedelta(seconds=31)
+    )
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await svc.check_quiescent(  # type: ignore[arg-type]
+            session,
+            _row(last_declared_at=T0 - timedelta(days=1)),
+            server_uptime_s=10_000.0,
+            confirmation=conf,
+        )
+    assert info.value.details["signal"] == "server_listener_unconfirmed"
+    assert session.calls == ["listener", "clock"]
+
+
+async def test_locked_check_judges_the_window_age_on_u2_not_u1() -> None:
+    """Finding 2: u1 is in an old window, u2 in a window opened after the
+    request (a restart between the two observations), and the locked read
+    still returns u2. The window age is taken from u2, so it is refused as a
+    recent start; judged on u1's day-old window this step would pass."""
+    u1_at = T0 + timedelta(hours=1)
+    u1 = listener_svc.ListenerAvailability(T0 - timedelta(days=1), u1_at, "w")
+    new_start = u1_at + timedelta(seconds=5)
+    u2 = listener_svc.ListenerAvailability(new_start, u1_at + timedelta(seconds=10), "w")
+    conf = svc.ListenerConfirmation(u1, u2)
+    session = _Record((u2.started_at, u2.last_seen_at, "w"), u1_at + timedelta(seconds=11))
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await svc.check_quiescent(  # type: ignore[arg-type]
+            session,
+            _row(last_declared_at=T0 - timedelta(days=1)),
+            server_uptime_s=10_000.0,
+            confirmation=conf,
+        )
+    assert info.value.details["signal"] == "server_recent_start"
+    assert session.calls == ["listener", "clock"]
+
+
+async def _stale_locked_heartbeat_check(locked_age_s: float) -> None:
+    """u1 (the decision point) is 10 s before the observation, inside the
+    gap; the locked record keeps u2's window and writer, and its heartbeat is
+    ``locked_age_s`` old when the clock is read after it."""
+    u1_at = T0 + timedelta(hours=1)
+    conf = _conf(u1_at, T0 - timedelta(days=1))
+    observed_at = u1_at + timedelta(seconds=10)
+    session = _Record(
+        (conf.u2.started_at, observed_at - timedelta(seconds=locked_age_s), "w"), observed_at
+    )
+    await svc.check_quiescent(  # type: ignore[arg-type]
+        session,
+        _row(last_declared_at=T0 - timedelta(days=1), identity=None),
+        server_uptime_s=10_000.0,
+        confirmation=conf,
+    )
+
+
+async def test_stale_locked_heartbeat_is_refused_within_the_decision_gap() -> None:
+    """PR #53 gate round 2: the decision-to-observation interval (10 s) is
+    within ``AVAILABILITY_GAP_S``, so only the locked heartbeat's freshness
+    (``continuously_available_for``) can refuse here."""
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await _stale_locked_heartbeat_check(listener_svc.AVAILABILITY_GAP_S + 1)
+    assert info.value.details["signal"] == "server_listener_unconfirmed"
+
+
+async def test_fresh_locked_heartbeat_passes_step_7c() -> None:
+    """Control for the test above: the same inputs with a heartbeat inside
+    the gap pass 7c and stop at 7d (the row has no identity)."""
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await _stale_locked_heartbeat_check(listener_svc.AVAILABILITY_GAP_S - 1)
+    assert info.value.details["signal"] == "identity"

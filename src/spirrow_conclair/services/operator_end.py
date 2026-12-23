@@ -445,7 +445,6 @@ async def check_quiescent(
     session: AsyncSession,
     row: AgentSession,
     *,
-    db_now: datetime,
     server_uptime_s: float,
     confirmation: ListenerConfirmation,
 ) -> None:
@@ -453,11 +452,15 @@ async def check_quiescent(
 
     The decision point is ``confirmation.decision_at`` (u1's DB time, a lower
     bound of u2's flag read; design v2.5 Obj-5-2, Obj-6-1). 7b, 7c and 7e
-    require their 3N at that point, not at ``db_now``. Under the lock the
+    require their 3N at that point, not at ``observed_at``. Under the lock the
     record is read again: it must still be u2's window and writer, and
-    ``db_now - decision_at`` must be at most ``AVAILABILITY_GAP_S`` (Obj-6-2).
-    That bounds the interval from u1 to this check only; the time from this
-    check to the commit is not bounded here.
+    ``observed_at - decision_at`` must be at most ``AVAILABILITY_GAP_S``
+    (Obj-6-2). ``observed_at`` is the DB clock read *after* that locked
+    record read, so a stall during the read counts against the limit (PR #52
+    gate round 1, finding 1; pinned by tests/unit/test_operator_end_quiescence.py::
+    test_locked_check_reads_the_clock_after_the_listener_record). That bounds
+    the interval from u1 to the end of this observation only; the time from
+    this check to the commit is not bounded here.
 
     7a. ``liveness_interval_s`` is not the contract's N (NULL included) ->
         ``quiescence_unverifiable`` (``signal=contract``).
@@ -466,7 +469,7 @@ async def check_quiescent(
         same row lock, so none lands between this and the close.
     7c. the declaration listener (``main.create_app``, another process) is
         not available now (no record, or its last heartbeat is more than
-        ``AVAILABILITY_GAP_S`` old on ``db_now``), or has been continuously
+        ``AVAILABILITY_GAP_S`` old on ``observed_at``), or has been continuously
         available for at most 3N (0018, ``services.listener_start``); or
         this app has served for at most 3N (``server_uptime_s``, from its
         lifespan startup) -> ``not_quiescent``
@@ -492,13 +495,14 @@ async def check_quiescent(
     if server_uptime_s <= window.total_seconds():
         raise _not_quiescent("server_recent_start", None)
     record = await listener_availability(session, DECLARATION_LISTENER)
+    observed_at = await _agent_session.db_now(session)
     u2 = confirmation.u2
     if (
         record is None
         or record.writer_id != u2.writer_id
         or record.started_at != u2.started_at
-        or db_now - decision_at > timedelta(seconds=AVAILABILITY_GAP_S)
-        or continuously_available_for(record, db_now) is None
+        or observed_at - decision_at > timedelta(seconds=AVAILABILITY_GAP_S)
+        or continuously_available_for(record, observed_at) is None
     ):
         raise _unconfirmed()
     if decision_at - u2.started_at <= window:
@@ -601,7 +605,7 @@ async def operator_end(
         return "already_ended", row, await _existing_audit_id(session, uuid)
     now = await _agent_session.db_now(session)
     await check_quiescent(
-        session, row, db_now=now, server_uptime_s=server_uptime_s, confirmation=confirmation
+        session, row, server_uptime_s=server_uptime_s, confirmation=confirmation
     )
     check_evidence(req.evidence, uuid=uuid, row=row)
     if not await ruling_exists(session, req.ruling):
