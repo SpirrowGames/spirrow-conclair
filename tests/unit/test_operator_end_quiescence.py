@@ -154,6 +154,11 @@ class _ListenerOnly(_NoDb):
 
     def __init__(self, started_at: datetime | None, last_seen_at: datetime) -> None:
         self.record = None if started_at is None else (started_at, last_seen_at, "w")
+        self.now = last_seen_at
+
+    async def scalar(self, _stmt: Any) -> Any:
+        # The DB clock check_quiescent reads after the listener record.
+        return self.now
 
     async def execute(self, _stmt: Any) -> Any:
         record = self.record
@@ -179,7 +184,7 @@ async def _check(
     )
     confirmation = svc.ListenerConfirmation(u2, u2)
     await svc.check_quiescent(  # type: ignore[arg-type]
-        session, row, db_now=now, server_uptime_s=uptime, confirmation=confirmation
+        session, row, server_uptime_s=uptime, confirmation=confirmation
     )
 
 
@@ -786,10 +791,20 @@ def _conf(u1_at: datetime, started: datetime) -> Any:
 
 
 class _Record(_NoDb):
-    def __init__(self, record: Any) -> None:
+    """Answers the locked listener read with ``record`` and the DB clock read
+    after it with ``now``, logging the order of the two."""
+
+    def __init__(self, record: Any, now: datetime) -> None:
         self.record = record
+        self.now = now
+        self.calls: list[str] = []
+
+    async def scalar(self, _stmt: Any) -> Any:
+        self.calls.append("clock")
+        return self.now
 
     async def execute(self, _stmt: Any) -> Any:
+        self.calls.append("listener")
         record = self.record
 
         class _Result:
@@ -805,12 +820,11 @@ async def test_liveness_is_judged_at_u1_not_at_the_locked_check() -> None:
     declared = T0
     u1_at = declared + timedelta(seconds=899)
     conf = _conf(u1_at, T0 - timedelta(days=1))
-    session = _Record((conf.u2.started_at, conf.u2.last_seen_at, "w"))
+    session = _Record((conf.u2.started_at, conf.u2.last_seen_at, "w"), declared + timedelta(seconds=903))
     with pytest.raises(ChatroomOperatorEndStateError) as info:
         await svc.check_quiescent(  # type: ignore[arg-type]
             session,
             _row(last_declared_at=declared),
-            db_now=declared + timedelta(seconds=903),
             server_uptime_s=10_000.0,
             confirmation=conf,
         )
@@ -822,12 +836,11 @@ async def test_locked_check_more_than_gap_after_u1_is_refused() -> None:
     check, so a delayed u2 write plus a lock wait cannot stretch it."""
     u1_at = T0 + timedelta(hours=1)
     conf = _conf(u1_at, T0 - timedelta(days=1))
-    session = _Record((conf.u2.started_at, conf.u2.last_seen_at, "w"))
+    session = _Record((conf.u2.started_at, conf.u2.last_seen_at, "w"), u1_at + timedelta(seconds=listener_svc.AVAILABILITY_GAP_S + 1))
     with pytest.raises(ChatroomOperatorEndStateError) as info:
         await svc.check_quiescent(  # type: ignore[arg-type]
             session,
             _row(last_declared_at=T0 - timedelta(days=1)),
-            db_now=u1_at + timedelta(seconds=listener_svc.AVAILABILITY_GAP_S + 1),
             server_uptime_s=10_000.0,
             confirmation=conf,
         )
@@ -837,13 +850,57 @@ async def test_locked_check_more_than_gap_after_u1_is_refused() -> None:
 async def test_locked_check_refuses_a_window_changed_since_u2() -> None:
     u1_at = T0 + timedelta(hours=1)
     conf = _conf(u1_at, T0 - timedelta(days=1))
-    session = _Record((u1_at + timedelta(seconds=11), u1_at + timedelta(seconds=11), "w"))
+    session = _Record((u1_at + timedelta(seconds=11), u1_at + timedelta(seconds=11), "w"), u1_at + timedelta(seconds=12))
     with pytest.raises(ChatroomOperatorEndStateError) as info:
         await svc.check_quiescent(  # type: ignore[arg-type]
             session,
             _row(last_declared_at=T0 - timedelta(days=1)),
-            db_now=u1_at + timedelta(seconds=12),
             server_uptime_s=10_000.0,
             confirmation=conf,
         )
     assert info.value.details["signal"] == "server_listener_unconfirmed"
+
+
+# --- PR #52 gate round 1 ------------------------------------------------------
+
+
+async def test_locked_check_reads_the_clock_after_the_listener_record() -> None:
+    """Finding 1: u1 at 0 s and u2 at 10 s; the listener then stops and the
+    locked read stalls until 31 s, while the DB still holds u2. The freshness
+    checks run on the clock read after that record, so the close is refused."""
+    u1_at = T0 + timedelta(hours=1)
+    conf = _conf(u1_at, T0 - timedelta(days=1))
+    session = _Record(
+        (conf.u2.started_at, conf.u2.last_seen_at, "w"), u1_at + timedelta(seconds=31)
+    )
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await svc.check_quiescent(  # type: ignore[arg-type]
+            session,
+            _row(last_declared_at=T0 - timedelta(days=1)),
+            server_uptime_s=10_000.0,
+            confirmation=conf,
+        )
+    assert info.value.details["signal"] == "server_listener_unconfirmed"
+    assert session.calls == ["listener", "clock"]
+
+
+async def test_locked_check_judges_the_window_age_on_u2_not_u1() -> None:
+    """Finding 2: u1 is in an old window, u2 in a window opened after the
+    request (a restart between the two observations), and the locked read
+    still returns u2. The window age is taken from u2, so it is refused as a
+    recent start; judged on u1's day-old window this step would pass."""
+    u1_at = T0 + timedelta(hours=1)
+    u1 = listener_svc.ListenerAvailability(T0 - timedelta(days=1), u1_at, "w")
+    new_start = u1_at + timedelta(seconds=5)
+    u2 = listener_svc.ListenerAvailability(new_start, u1_at + timedelta(seconds=10), "w")
+    conf = svc.ListenerConfirmation(u1, u2)
+    session = _Record((u2.started_at, u2.last_seen_at, "w"), u1_at + timedelta(seconds=11))
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await svc.check_quiescent(  # type: ignore[arg-type]
+            session,
+            _row(last_declared_at=T0 - timedelta(days=1)),
+            server_uptime_s=10_000.0,
+            confirmation=conf,
+        )
+    assert info.value.details["signal"] == "server_recent_start"
+    assert session.calls == ["listener", "clock"]

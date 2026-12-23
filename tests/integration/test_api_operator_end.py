@@ -1064,32 +1064,6 @@ async def test_lost_declaration_listener_is_not_quiescent(
     await _assert_untouched(db_session)
 
 
-async def test_new_window_after_the_request_refuses_the_close(
-    uds: AsyncClient,
-    seeded: None,
-    db_session: AsyncSession,
-    session_factory: async_sessionmaker[AsyncSession],
-    declaration_heartbeat: _Heartbeat,
-) -> None:
-    """Design v2.5: a heartbeat from another writer (a restart, or the start
-    a pending failure writes) opens a new window; u2 sees it and the close is
-    refused as a recent start."""
-    from spirrow_conclair.services.listener_start import (
-        DECLARATION_LISTENER,
-        record_listener_start,
-    )
-
-    await declaration_heartbeat.stop()
-    async with session_factory() as s:
-        await record_listener_start(s, DECLARATION_LISTENER, TEST_WRITER)
-        await s.commit()
-    declaration_heartbeat.start()
-    status, error_type, details = _err(await _call(uds))
-    assert (status, error_type) == (409, "not_quiescent")
-    assert details["signal"] == "server_recent_start"
-    await _assert_untouched(db_session)
-
-
 async def test_row_lock_timeout_refuses_and_writes_nothing(
     uds: AsyncClient,
     seeded: None,
@@ -1230,13 +1204,11 @@ async def test_contended_listener_start_reads_the_clock_after_the_wait(
 
 
 async def test_declaration_listener_start_is_recorded_on_every_startup(
-    database_url: str, db_session: AsyncSession
+    database_url: str, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Finding 2: ``main.lifespan`` upserts the start on the DB clock each
     time it starts, before it serves."""
-    import os
-
-    os.environ["DATABASE_URL"] = database_url
+    monkeypatch.setenv("DATABASE_URL", database_url)
     from spirrow_conclair.config import get_settings
     from spirrow_conclair.main import create_app, lifespan
 

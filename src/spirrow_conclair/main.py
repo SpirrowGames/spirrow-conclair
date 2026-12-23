@@ -94,10 +94,13 @@ async def _declaration_listener_heartbeat(app: FastAPI) -> None:
     broken = False
     while True:
         await asyncio.sleep(HEARTBEAT_INTERVAL_S)
-        # Order matters: a pending declaration failure is read here, before
-        # the write, and turns this beat into a start, so ``last_seen_at``
-        # never advances over a failure without a new window in the same
-        # write. Step 7c's confirmation relies on it (design v2.4 section 1);
+        # Order matters: a declaration failure already pending at this flag
+        # read turns this beat into a start, so ``last_seen_at`` never
+        # advances over such a failure without a new window in the same
+        # write. A failure raised after the flag read, while this beat's
+        # write is in flight, can still be followed by that one plain beat;
+        # the two-observation confirmation (u1, u2) is what covers it. Step
+        # 7c's confirmation relies on this (design v2.4 section 1);
         # pinned by tests/unit/test_operator_end_quiescence.py::
         # test_pending_failure_never_produces_a_plain_heartbeat.
         if app.state.declaration_failed:
