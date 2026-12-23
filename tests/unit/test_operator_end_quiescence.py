@@ -152,9 +152,13 @@ class _ListenerOnly(_NoDb):
     """Answers the one query step 7c makes (the declaration listener's
     availability record) and fails the test on anything else."""
 
-    def __init__(self, started_at: datetime | None, last_seen_at: datetime) -> None:
+    def __init__(
+        self, started_at: datetime | None, last_seen_at: datetime, observed_at: datetime
+    ) -> None:
         self.record = None if started_at is None else (started_at, last_seen_at, "w")
-        self.now = last_seen_at
+        # The observation clock is its own value, not the heartbeat's time
+        # (PR #53 gate round 1 advisory), as in ``_Record``.
+        self.now = observed_at
 
     async def scalar(self, _stmt: Any) -> Any:
         # The DB clock check_quiescent reads after the listener record.
@@ -176,9 +180,11 @@ async def _check(
     now: datetime,
     uptime: float = 10_000.0,
     listener_start: datetime | None = T0 - timedelta(days=1),
+    observed_at: datetime | None = None,
 ) -> None:
     # The decision point (u1's DB time) is ``now``; u2 is the record itself.
-    session = _ListenerOnly(listener_start, now)
+    # ``observed_at`` is the DB clock after the locked read (default ``now``).
+    session = _ListenerOnly(listener_start, now, now if observed_at is None else observed_at)
     u2 = listener_svc.ListenerAvailability(
         listener_start if listener_start is not None else now, now, "w"
     )
@@ -904,3 +910,17 @@ async def test_locked_check_judges_the_window_age_on_u2_not_u1() -> None:
         )
     assert info.value.details["signal"] == "server_recent_start"
     assert session.calls == ["listener", "clock"]
+
+
+async def test_heartbeat_older_than_the_gap_at_observation_is_refused() -> None:
+    """PR #53 gate round 1 advisory: with the observation clock set apart
+    from the heartbeat, a heartbeat older than ``AVAILABILITY_GAP_S`` when
+    the locked read completes refuses the close."""
+    now = T0 + timedelta(seconds=901)
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await _check(
+            _row(),
+            now=now,
+            observed_at=now + timedelta(seconds=listener_svc.AVAILABILITY_GAP_S + 1),
+        )
+    assert info.value.details["signal"] == "server_listener_unconfirmed"
