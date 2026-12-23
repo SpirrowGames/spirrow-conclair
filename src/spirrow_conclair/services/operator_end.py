@@ -551,6 +551,20 @@ async def operator_end(
     ``ended_at`` / ``closed_at`` are the database clock read once after the
     lock, the same value the staleness judgement used.
     """
+    # Steps 4-6 once without the lock, so a call refused by them is refused
+    # at once rather than after the confirmation wait; all of them run again
+    # under the lock below.
+    pre = await session.scalar(select(AgentSession).where(AgentSession.cc_session_uuid == uuid))
+    if pre is None:
+        raise ChatroomOperatorEndNotFoundError(uuid)
+    if pre.host is None or pre.host not in hosts:
+        raise ChatroomOperatorEndPermissionError(
+            "host", "this principal is not granted operator_end on the row's host"
+        )
+    if pre.source != "loop":
+        raise ChatroomOperatorEndStateError("not_loop", "only a source='loop' row can be closed")
+    if pre.ended_at is not None:
+        return "already_ended", pre, await _existing_audit_id(session, uuid)
     confirmation = await confirm_declaration_listener(session)
     # Before the row lock, in this transaction (design v2.6 Obj-7-1). On a
     # timeout the refusal propagates out of the caller's ``session.begin()``,
