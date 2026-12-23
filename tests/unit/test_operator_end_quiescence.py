@@ -722,6 +722,11 @@ class _JumpingListener(_ClockedListener):
     def __init__(self, records: list[Any], start: datetime, ticks: list[float]) -> None:
         super().__init__(records, start, 0.0)
         self.ticks = [timedelta(seconds=t) for t in ticks]
+        self.polls = 0
+
+    async def execute(self, stmt: Any) -> Any:
+        self.polls += 1
+        return await super().execute(stmt)
 
     async def scalar(self, _stmt: Any) -> Any:
         if not self.started:
@@ -744,7 +749,7 @@ async def test_confirmation_refuses_a_late_first_observation() -> None:
     with pytest.raises(ChatroomOperatorEndStateError) as info:
         await _confirm(session)
     assert info.value.details["signal"] == "server_listener_unconfirmed"
-    assert session.records == [u2], "refused on the first poll, before u2 was read"
+    assert session.polls == 1, "refused on the first poll, before u2 was read"
 
 
 async def test_confirmation_refuses_a_late_second_observation() -> None:

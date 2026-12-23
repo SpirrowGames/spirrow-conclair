@@ -1431,7 +1431,10 @@ async def test_heartbeat_gap_and_stored_time_use_one_clock_reading(
     start0, seen0 = await _listener_row(db_session)
     pinned = seen0 + timedelta(seconds=after_s)
 
+    reads: list[Any] = []
+
     async def fixed_clock(_session: AsyncSession) -> Any:
+        reads.append(pinned)
         return pinned
 
     monkeypatch.setattr(listener_svc, "_locked_clock", fixed_clock)
@@ -1442,5 +1445,6 @@ async def test_heartbeat_gap_and_stored_time_use_one_clock_reading(
         await s.commit()
     db_session.expire_all()
     start, seen = await _listener_row(db_session)
+    assert len(reads) == 1, "the gap and the stored time must come from one clock reading"
     assert seen == pinned
     assert start == (pinned if restarts else start0)
