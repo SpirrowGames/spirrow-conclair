@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -43,6 +44,10 @@ from spirrow_conclair.web.deps import set_templates
 
 logger = logging.getLogger(__name__)
 
+#: This process's identity as the declaration listener's availability writer
+#: (0018 ``writer_id``), generated once per startup.
+LISTENER_WRITER_ID = str(uuid.uuid4())
+
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -65,11 +70,11 @@ async def lifespan(app: FastAPI):
         await dispose_db()
 
 
-async def _write_listener(write: Callable[[AsyncSession, str], Awaitable[None]]) -> None:
+async def _write_listener(write: Callable[[AsyncSession, str, str], Awaitable[None]]) -> None:
     """One committed availability write (0018). At startup a failure stops
     the startup (``services.listener_start``)."""
     async with get_sessionmaker()() as session:
-        await write(session, DECLARATION_LISTENER)
+        await write(session, DECLARATION_LISTENER, LISTENER_WRITER_ID)
         await session.commit()
 
 
@@ -86,6 +91,12 @@ async def _declaration_listener_heartbeat(app: FastAPI) -> None:
     broken = False
     while True:
         await asyncio.sleep(HEARTBEAT_INTERVAL_S)
+        # Order matters: a pending declaration failure is read here, before
+        # the write, and turns this beat into a start, so ``last_seen_at``
+        # never advances over a failure without a new window in the same
+        # write. Step 7c's confirmation relies on it (design v2.4 section 1);
+        # pinned by tests/unit/test_operator_end_quiescence.py::
+        # test_pending_failure_never_produces_a_plain_heartbeat.
         if app.state.declaration_failed:
             app.state.declaration_failed = False
             broken = True

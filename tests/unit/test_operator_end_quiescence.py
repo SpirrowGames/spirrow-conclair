@@ -153,7 +153,7 @@ class _ListenerOnly(_NoDb):
     availability record) and fails the test on anything else."""
 
     def __init__(self, started_at: datetime | None, last_seen_at: datetime) -> None:
-        self.record = None if started_at is None else (started_at, last_seen_at)
+        self.record = None if started_at is None else (started_at, last_seen_at, "w")
 
     async def execute(self, _stmt: Any) -> Any:
         record = self.record
@@ -220,12 +220,12 @@ def test_availability_gap_boundary() -> None:
     available; one microsecond more is not."""
     gap = timedelta(seconds=listener_svc.AVAILABILITY_GAP_S)
     eps = timedelta(microseconds=1)
-    rec = listener_svc.ListenerAvailability(T0 - timedelta(hours=1), T0)
+    rec = listener_svc.ListenerAvailability(T0 - timedelta(hours=1), T0, "w")
     assert listener_svc.continuously_available_for(rec, T0 + gap) == timedelta(hours=1) + gap
     assert listener_svc.continuously_available_for(rec, T0 + gap + eps) is None
     assert listener_svc.continuously_available_for(None, T0) is None
     # Round 4, finding 1: a beat missed or delayed past 1.5 intervals.
-    assert listener_svc.AVAILABILITY_GAP_S == 45
+    assert listener_svc.AVAILABILITY_GAP_S == 15
 
 
 async def test_declaration_listener_older_than_3n_passes_7c() -> None:
@@ -535,7 +535,7 @@ def _fake_writes(
             committed.extend(self.pending)
 
     def writer(kind: str) -> Any:
-        async def write(session: Any, _listener: str) -> None:
+        async def write(session: Any, _listener: str, _writer_id: str) -> None:
             counts["write"] += 1
             if counts["write"] in fail:
                 raise ConnectionError("db down")
@@ -615,3 +615,26 @@ def test_declaration_5xx_sets_the_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert r.status_code >= 500
     assert app.state.declaration_failed is True
+
+
+async def test_pending_failure_never_produces_a_plain_heartbeat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Design v2.4 section 1: a declaration failure pending when a beat is due
+    turns that beat into a start, so ``last_seen_at`` never advances over the
+    failure inside the old window. Every committed write after the flag is
+    set, up to and including the first one, is a start."""
+    main = _main(monkeypatch)
+    writes = _fake_writes(monkeypatch, fail=set())
+    app = main.create_app(Settings(database_url=DB))
+    async with main.lifespan(app):
+        await _until(lambda: len(writes) >= 2)
+        seen = len(writes)
+        app.state.declaration_failed = True
+        await _until(lambda: len(writes) >= seen + 2)
+    # A beat already past its flag read may commit once more (that is the
+    # race step 7c's second confirmation absorbs); after it, the first write
+    # that read the flag is a start.
+    after = writes[seen:]
+    assert "start" in after[:2]
+    assert after.index("start") <= 1

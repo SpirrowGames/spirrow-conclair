@@ -180,6 +180,10 @@ async def seeded(client: AsyncClient, session_factory: async_sessionmaker[AsyncS
     await _listener_started(session_factory, 3600)
 
 
+#: The writer ``_listener_started`` records (0018 ``writer_id``).
+TEST_WRITER = "test-writer"
+
+
 async def _listener_started(
     session_factory: async_sessionmaker[AsyncSession],
     seconds_ago: float,
@@ -191,13 +195,13 @@ async def _listener_started(
     async with session_factory() as s:
         await s.execute(
             text(
-                "INSERT INTO listener_starts (listener, started_at, last_seen_at) VALUES "
-                "('declaration', clock_timestamp() - make_interval(secs => :secs), "
-                "clock_timestamp() - make_interval(secs => :seen)) "
+                "INSERT INTO listener_starts (listener, started_at, last_seen_at, writer_id) "
+                "VALUES ('declaration', clock_timestamp() - make_interval(secs => :secs), "
+                "clock_timestamp() - make_interval(secs => :seen), :writer) "
                 "ON CONFLICT (listener) DO UPDATE SET started_at = EXCLUDED.started_at, "
-                "last_seen_at = EXCLUDED.last_seen_at"
+                "last_seen_at = EXCLUDED.last_seen_at, writer_id = EXCLUDED.writer_id"
             ),
-            {"secs": seconds_ago, "seen": seen_ago},
+            {"secs": seconds_ago, "seen": seen_ago, "writer": TEST_WRITER},
         )
         await s.commit()
 
@@ -1003,7 +1007,7 @@ async def _listener_row(db: AsyncSession) -> tuple[Any, Any]:
     return found[0], found[1]
 
 
-@pytest.mark.parametrize(("seen_ago", "restarts"), [(30.0, False), (75.0, True)])
+@pytest.mark.parametrize(("seen_ago", "restarts"), [(5.0, False), (25.0, True)])
 async def test_heartbeat_restarts_the_window_only_after_a_gap(
     db_session: AsyncSession,
     session_factory: async_sessionmaker[AsyncSession],
@@ -1012,7 +1016,7 @@ async def test_heartbeat_restarts_the_window_only_after_a_gap(
 ) -> None:
     """Round 2, finding 1: a heartbeat keeps the window across a short pause
     and opens a new one after a gap longer than ``AVAILABILITY_GAP_S``
-    (75 s: a delayed write, round 4)."""
+    (25 s: a delayed write, round 4)."""
     from spirrow_conclair.services.listener_start import (
         DECLARATION_LISTENER,
         record_listener_heartbeat,
@@ -1022,7 +1026,7 @@ async def test_heartbeat_restarts_the_window_only_after_a_gap(
     old_start, _ = await _listener_row(db_session)
     async with session_factory() as s:
         before = await s.scalar(text("SELECT clock_timestamp()"))
-        await record_listener_heartbeat(s, DECLARATION_LISTENER)
+        await record_listener_heartbeat(s, DECLARATION_LISTENER, TEST_WRITER)
         await s.commit()
     start, seen = await _listener_row(db_session)
     assert seen >= before
@@ -1030,6 +1034,31 @@ async def test_heartbeat_restarts_the_window_only_after_a_gap(
         assert start >= before
     else:
         assert start == old_start
+
+
+async def test_heartbeat_from_another_writer_opens_a_new_window(
+    db_session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Design v2.5 1-b: a heartbeat whose ``writer_id`` does not own the row
+    writes a start (new window, new owner) instead of extending the window."""
+    from spirrow_conclair.services.listener_start import (
+        DECLARATION_LISTENER,
+        record_listener_heartbeat,
+    )
+
+    await _listener_started(session_factory, 3600)
+    async with session_factory() as s:
+        before = await s.scalar(text("SELECT clock_timestamp()"))
+        await record_listener_heartbeat(s, DECLARATION_LISTENER, "other-writer")
+        await s.commit()
+    start, seen = await _listener_row(db_session)
+    assert start >= before
+    assert seen >= before
+    owner = await db_session.scalar(
+        text("SELECT writer_id FROM listener_starts WHERE listener = 'declaration'")
+    )
+    assert owner == "other-writer"
 
 
 async def test_contended_listener_start_reads_the_clock_after_the_wait(
@@ -1047,7 +1076,7 @@ async def test_contended_listener_start_reads_the_clock_after_the_wait(
 
     async def restart() -> None:
         async with session_factory() as s:
-            await record_listener_start(s, DECLARATION_LISTENER)
+            await record_listener_start(s, DECLARATION_LISTENER, TEST_WRITER)
             await s.commit()
 
     async with session_factory() as holder:

@@ -27,13 +27,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from spirrow_conclair.models.listener_start import DECLARATION_LISTENER, ListenerStart
 
-HEARTBEAT_INTERVAL_S = 30
+HEARTBEAT_INTERVAL_S = 10
 #: An older heartbeat means not available; a heartbeat committed longer
 #: after the previous one opens a new window (pinned by
 #: tests/integration/test_api_operator_end.py::test_heartbeat_restarts_the_window_only_after_a_gap).
@@ -44,48 +44,59 @@ AVAILABILITY_GAP_S = HEARTBEAT_INTERVAL_S * 3 // 2
 class ListenerAvailability:
     started_at: datetime
     last_seen_at: datetime
+    writer_id: str
 
 
-async def record_listener_start(session: AsyncSession, listener: str) -> None:
-    """Open a new availability window at this startup (caller commits)."""
+async def record_listener_start(session: AsyncSession, listener: str, writer_id: str) -> None:
+    """Open a new availability window owned by ``writer_id`` (caller commits)."""
     stmt = pg_insert(ListenerStart).values(
         listener=listener,
         started_at=func.clock_timestamp(),
         last_seen_at=func.clock_timestamp(),
+        writer_id=writer_id,
     )
     await session.execute(
         stmt.on_conflict_do_update(
             index_elements=[ListenerStart.listener],
             # Not EXCLUDED.*: those were evaluated before any lock wait.
-            set_={"started_at": func.clock_timestamp(), "last_seen_at": func.clock_timestamp()},
-        )
-    )
-
-
-async def record_listener_heartbeat(session: AsyncSession, listener: str) -> None:
-    """Advance ``last_seen_at``; after a gap, also restart the window
-    (caller commits)."""
-    gap = func.make_interval(0, 0, 0, 0, 0, 0, AVAILABILITY_GAP_S)
-    stmt = pg_insert(ListenerStart).values(
-        listener=listener,
-        started_at=func.clock_timestamp(),
-        last_seen_at=func.clock_timestamp(),
-    )
-    await session.execute(
-        stmt.on_conflict_do_update(
-            index_elements=[ListenerStart.listener],
             set_={
-                "started_at": case(
-                    (
-                        ListenerStart.last_seen_at < func.clock_timestamp() - gap,
-                        func.clock_timestamp(),
-                    ),
-                    else_=ListenerStart.started_at,
-                ),
+                "started_at": func.clock_timestamp(),
                 "last_seen_at": func.clock_timestamp(),
+                "writer_id": writer_id,
             },
         )
     )
+
+
+async def record_listener_heartbeat(session: AsyncSession, listener: str, writer_id: str) -> None:
+    """Advance ``last_seen_at`` of the row ``writer_id`` owns; after a gap,
+    also restart the window. When the row is missing or another writer owns
+    it, write a start instead, so a change of writer always opens a new
+    window (caller commits).
+
+    This only cuts the window on a writer change it can observe. It relies on
+    the declaration listener being a single process: a second process that
+    serves declarations but cannot write heartbeats would keep its failure to
+    itself while this writer keeps confirming (design v2.6, advisory 3).
+    """
+    gap = func.make_interval(0, 0, 0, 0, 0, 0, AVAILABILITY_GAP_S)
+    result = await session.execute(
+        update(ListenerStart)
+        .where(ListenerStart.listener == listener, ListenerStart.writer_id == writer_id)
+        .values(
+            started_at=case(
+                (
+                    ListenerStart.last_seen_at < func.clock_timestamp() - gap,
+                    func.clock_timestamp(),
+                ),
+                else_=ListenerStart.started_at,
+            ),
+            last_seen_at=func.clock_timestamp(),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount == 0:
+        await record_listener_start(session, listener, writer_id)
 
 
 async def listener_availability(
@@ -94,14 +105,16 @@ async def listener_availability(
     """The record of ``listener``, or ``None`` when there is none."""
     found = (
         await session.execute(
-            select(ListenerStart.started_at, ListenerStart.last_seen_at).where(
+            select(
+                ListenerStart.started_at, ListenerStart.last_seen_at, ListenerStart.writer_id
+            ).where(
                 ListenerStart.listener == listener
             )
         )
     ).first()
     if found is None:
         return None
-    return ListenerAvailability(found[0], found[1])
+    return ListenerAvailability(found[0], found[1], found[2])
 
 
 def continuously_available_for(
