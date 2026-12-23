@@ -912,15 +912,36 @@ async def test_locked_check_judges_the_window_age_on_u2_not_u1() -> None:
     assert session.calls == ["listener", "clock"]
 
 
-async def test_heartbeat_older_than_the_gap_at_observation_is_refused() -> None:
-    """PR #53 gate round 1 advisory: with the observation clock set apart
-    from the heartbeat, a heartbeat older than ``AVAILABILITY_GAP_S`` when
-    the locked read completes refuses the close."""
-    now = T0 + timedelta(seconds=901)
+async def _stale_locked_heartbeat_check(locked_age_s: float) -> None:
+    """u1 (the decision point) is 10 s before the observation, inside the
+    gap; the locked record keeps u2's window and writer, and its heartbeat is
+    ``locked_age_s`` old when the clock is read after it."""
+    u1_at = T0 + timedelta(hours=1)
+    conf = _conf(u1_at, T0 - timedelta(days=1))
+    observed_at = u1_at + timedelta(seconds=10)
+    session = _Record(
+        (conf.u2.started_at, observed_at - timedelta(seconds=locked_age_s), "w"), observed_at
+    )
+    await svc.check_quiescent(  # type: ignore[arg-type]
+        session,
+        _row(last_declared_at=T0 - timedelta(days=1), identity=None),
+        server_uptime_s=10_000.0,
+        confirmation=conf,
+    )
+
+
+async def test_stale_locked_heartbeat_is_refused_within_the_decision_gap() -> None:
+    """PR #53 gate round 2: the decision-to-observation interval (10 s) is
+    within ``AVAILABILITY_GAP_S``, so only the locked heartbeat's freshness
+    (``continuously_available_for``) can refuse here."""
     with pytest.raises(ChatroomOperatorEndStateError) as info:
-        await _check(
-            _row(),
-            now=now,
-            observed_at=now + timedelta(seconds=listener_svc.AVAILABILITY_GAP_S + 1),
-        )
+        await _stale_locked_heartbeat_check(listener_svc.AVAILABILITY_GAP_S + 1)
     assert info.value.details["signal"] == "server_listener_unconfirmed"
+
+
+async def test_fresh_locked_heartbeat_passes_step_7c() -> None:
+    """Control for the test above: the same inputs with a heartbeat inside
+    the gap pass 7c and stop at 7d (the row has no identity)."""
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await _stale_locked_heartbeat_check(listener_svc.AVAILABILITY_GAP_S - 1)
+    assert info.value.details["signal"] == "identity"
