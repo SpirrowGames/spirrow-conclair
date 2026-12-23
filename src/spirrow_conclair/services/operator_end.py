@@ -58,12 +58,15 @@ not that it is *true*; it is recorded as sent.
 
 from __future__ import annotations
 
+import asyncio
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from spirrow_conclair.config import Settings
@@ -84,7 +87,9 @@ from spirrow_conclair.schemas.operator_end import RULING_RE, OperatorEndRequest
 from spirrow_conclair.services import agent_session as _agent_session
 from spirrow_conclair.services.agent_session import _locked
 from spirrow_conclair.services.listener_start import (
+    AVAILABILITY_GAP_S,
     DECLARATION_LISTENER,
+    ListenerAvailability,
     continuously_available_for,
     listener_availability,
 )
@@ -330,6 +335,84 @@ def _not_quiescent(signal: str, seconds_since: float | None) -> ChatroomOperator
     )
 
 
+#: How often step 7c's confirmation re-reads the listener record.
+CONFIRM_POLL_S = 1.0
+
+#: ``lock_timeout`` set before the ``agent_sessions`` row lock (design v2.6
+#: Obj-7-1). It bounds each lock acquisition, not the whole request.
+LOCK_TIMEOUT = "5s"
+
+#: PostgreSQL's ``lock_not_available``.
+_LOCK_NOT_AVAILABLE = "55P03"
+
+
+@dataclass(frozen=True)
+class ListenerConfirmation:
+    """Step 7c's two observed heartbeats after the close request (design
+    v2.5): ``u1`` is the first update after the request, ``u2`` the next one.
+    ``u1.last_seen_at`` is the conservative lower bound of the decision point
+    (Obj-6-1): u2's flag read happened after u1 committed."""
+
+    u1: ListenerAvailability
+    u2: ListenerAvailability
+
+    @property
+    def decision_at(self) -> datetime:
+        return self.u1.last_seen_at
+
+
+def _unconfirmed() -> ChatroomOperatorEndStateError:
+    return _not_quiescent("server_listener_unconfirmed", None)
+
+
+async def _next_update(
+    session: AsyncSession,
+    after: datetime,
+    sleep: Callable[[float], Awaitable[None]],
+    poll_s: float,
+) -> ListenerAvailability:
+    while True:
+        record = await listener_availability(session, DECLARATION_LISTENER)
+        if record is not None and record.last_seen_at > after:
+            return record
+        if await _agent_session.db_now(session) - after > timedelta(seconds=AVAILABILITY_GAP_S):
+            raise _unconfirmed()
+        await sleep(poll_s)
+
+
+async def confirm_declaration_listener(
+    session: AsyncSession,
+    *,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    poll_s: float | None = None,
+) -> ListenerConfirmation:
+    """Step 7c, before the row lock: wait for two heartbeats after the request.
+
+    ``request_at`` is the DB clock now. ``u1`` is the first record whose
+    ``last_seen_at`` is later; ``u2`` the first one later than ``u1``. Each
+    wait gives up after ``AVAILABILITY_GAP_S`` on the DB clock with
+    ``signal=server_listener_unconfirmed``, so this wait is at most about
+    2 x ``AVAILABILITY_GAP_S`` (30 s); a healthy listener takes 10-20 s.
+
+    Why two (design v2.5 Obj-5-1): the heartbeat is a single serial writer,
+    so the iteration that writes ``u2`` starts after ``u1`` committed, which
+    is after ``request_at``, which is after any declaration failure known
+    before the request. That iteration reads the failure flag and writes a
+    start, so a failure before the request always shows as a new window in
+    ``u2``. ``u1`` alone can be a beat that read the flag before the failure
+    (PR gate msg-229). A different ``writer_id`` in ``u1`` and ``u2`` is
+    refused. This relies on a single listener process
+    (``services.listener_start``).
+    """
+    poll = CONFIRM_POLL_S if poll_s is None else poll_s
+    request_at = await _agent_session.db_now(session)
+    u1 = await _next_update(session, request_at, sleep, poll)
+    u2 = await _next_update(session, u1.last_seen_at, sleep, poll)
+    if u2.writer_id != u1.writer_id:
+        raise _unconfirmed()
+    return ListenerConfirmation(u1, u2)
+
+
 _NON_ALNUM = re.compile(r"[^a-z0-9]", re.IGNORECASE | re.ASCII)
 
 
@@ -358,8 +441,17 @@ async def check_quiescent(
     *,
     db_now: datetime,
     server_uptime_s: float,
+    confirmation: ListenerConfirmation,
 ) -> None:
     """Steps 7a-7e, under the row lock; raise 409 or return.
+
+    The decision point is ``confirmation.decision_at`` (u1's DB time, a lower
+    bound of u2's flag read; design v2.5 Obj-5-2, Obj-6-1). 7b, 7c and 7e
+    require their 3N at that point, not at ``db_now``. Under the lock the
+    record is read again: it must still be u2's window and writer, and
+    ``db_now - decision_at`` must be at most ``AVAILABILITY_GAP_S`` (Obj-6-2).
+    That bounds the interval from u1 to this check only; the time from this
+    check to the commit is not bounded here.
 
     7a. ``liveness_interval_s`` is not the contract's N (NULL included) ->
         ``quiescence_unverifiable`` (``signal=contract``).
@@ -388,14 +480,22 @@ async def check_quiescent(
         raise _unverifiable("contract", "the row is not under the liveness contract")
     assert interval is not None
     window = stale_after(interval)
-    if not is_stale(row.last_declared_at, db_now, interval):
-        raise _not_quiescent("liveness", (db_now - row.last_declared_at).total_seconds())
+    decision_at = confirmation.decision_at
+    if not is_stale(row.last_declared_at, decision_at, interval):
+        raise _not_quiescent("liveness", (decision_at - row.last_declared_at).total_seconds())
     if server_uptime_s <= window.total_seconds():
         raise _not_quiescent("server_recent_start", None)
-    available = continuously_available_for(
-        await listener_availability(session, DECLARATION_LISTENER), db_now
-    )
-    if available is None or available <= window:
+    record = await listener_availability(session, DECLARATION_LISTENER)
+    u2 = confirmation.u2
+    if (
+        record is None
+        or record.writer_id != u2.writer_id
+        or record.started_at != u2.started_at
+        or db_now - decision_at > timedelta(seconds=AVAILABILITY_GAP_S)
+        or continuously_available_for(record, db_now) is None
+    ):
+        raise _unconfirmed()
+    if decision_at - u2.started_at <= window:
         raise _not_quiescent("server_recent_start", None)
     identity = row.identity
     if identity is None:
@@ -407,16 +507,25 @@ async def check_quiescent(
         select(ChatroomEvent.actor, ChatroomEvent.timestamp)
         .where(
             ChatroomEvent.project == row.project,
-            ChatroomEvent.timestamp > db_now - window,
+            ChatroomEvent.timestamp > decision_at - window,
         )
         .order_by(ChatroomEvent.timestamp.desc())
     )
     try:
         async for actor, at in events:
             if _actor_is_row_identity(actor, identity, registered):
-                raise _not_quiescent("activity", (db_now - at).total_seconds())
+                raise _not_quiescent("activity", (decision_at - at).total_seconds())
     finally:
         await events.close()
+
+
+def _sqlstate(exc: DBAPIError) -> str | None:
+    orig = exc.orig
+    for candidate in (orig, getattr(orig, "__cause__", None)):
+        code = getattr(candidate, "sqlstate", None) or getattr(candidate, "pgcode", None)
+        if code:
+            return str(code)
+    return None
 
 
 async def _existing_audit_id(session: AsyncSession, uuid: str) -> int | None:
@@ -442,7 +551,17 @@ async def operator_end(
     ``ended_at`` / ``closed_at`` are the database clock read once after the
     lock, the same value the staleness judgement used.
     """
-    row = await _locked(session, uuid)
+    confirmation = await confirm_declaration_listener(session)
+    # Before the row lock, in this transaction (design v2.6 Obj-7-1). On a
+    # timeout the refusal propagates out of the caller's ``session.begin()``,
+    # which rolls the transaction back, so nothing is written.
+    await session.execute(text(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'"))
+    try:
+        row = await _locked(session, uuid)
+    except DBAPIError as exc:
+        if _sqlstate(exc) == _LOCK_NOT_AVAILABLE:
+            raise _unconfirmed() from exc
+        raise
     if row is None:
         raise ChatroomOperatorEndNotFoundError(uuid)
     if row.host is None or row.host not in hosts:
@@ -454,7 +573,9 @@ async def operator_end(
     if row.ended_at is not None:
         return "already_ended", row, await _existing_audit_id(session, uuid)
     now = await _agent_session.db_now(session)
-    await check_quiescent(session, row, db_now=now, server_uptime_s=server_uptime_s)
+    await check_quiescent(
+        session, row, db_now=now, server_uptime_s=server_uptime_s, confirmation=confirmation
+    )
     check_evidence(req.evidence, uuid=uuid, row=row)
     if not await ruling_exists(session, req.ruling):
         raise ChatroomOperatorEndUnprocessableError(

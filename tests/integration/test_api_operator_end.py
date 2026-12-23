@@ -16,6 +16,7 @@ just set, so the HTTP layer behind it can be exercised.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import json
 import logging
@@ -132,9 +133,56 @@ def _client_for(app: Any, *, checked: bool = True) -> Callable[[], AsyncClient]:
     return lambda: AsyncClient(transport=ASGITransport(app=listener), base_url="http://principal")
 
 
+class _Heartbeat:
+    """A real declaration-listener heartbeat (``record_listener_heartbeat``
+    as ``TEST_WRITER``) every 50 ms, standing in for ``main.lifespan``, so
+    step 7c's confirmation runs its production path (no bypass; PR #50 gate
+    round 5 advisory)."""
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._factory = session_factory
+        self._task: asyncio.Task[None] | None = None
+
+    async def _beat(self) -> None:
+        from spirrow_conclair.services.listener_start import (
+            DECLARATION_LISTENER,
+            record_listener_heartbeat,
+        )
+
+        while True:
+            async with self._factory() as s:
+                await record_listener_heartbeat(s, DECLARATION_LISTENER, TEST_WRITER)
+                await s.commit()
+            await asyncio.sleep(0.05)
+
+    def start(self) -> None:
+        self._task = asyncio.create_task(self._beat())
+
+    async def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+
+
 @pytest.fixture
-async def uds(client: AsyncClient) -> AsyncIterator[AsyncClient]:
-    """The principal app with operator_end enabled for OPERATOR on HOST."""
+async def declaration_heartbeat(
+    session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[_Heartbeat]:
+    monkeypatch.setattr(operator_end_svc, "CONFIRM_POLL_S", 0.02)
+    beat = _Heartbeat(session_factory)
+    beat.start()
+    yield beat
+    await beat.stop()
+
+
+@pytest.fixture
+async def uds(
+    client: AsyncClient, declaration_heartbeat: _Heartbeat
+) -> AsyncIterator[AsyncClient]:
+    """The principal app with operator_end enabled for OPERATOR on HOST,
+    with the declaration listener beating (``declaration_heartbeat``)."""
     async with _make_uds()() as c:
         yield c
 
@@ -983,13 +1031,73 @@ async def test_lost_declaration_listener_is_not_quiescent(
     seeded: None,
     db_session: AsyncSession,
     session_factory: async_sessionmaker[AsyncSession],
+    declaration_heartbeat: _Heartbeat,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Round 2, finding 1: a window opened an hour ago whose heartbeats
     stopped 120 s ago (the listener crashed; the principal app and the DB are
-    up) refuses the close."""
+    up) refuses the close: no update arrives after the request."""
+    await declaration_heartbeat.stop()
+    monkeypatch.setattr(operator_end_svc, "AVAILABILITY_GAP_S", 1)
     await _listener_started(session_factory, 3600, seen_ago=120)
     status, error_type, details = _err(await _call(uds))
-    assert (status, error_type, details["signal"]) == (409, "not_quiescent", "server_recent_start")
+    assert (status, error_type, details["signal"]) == (
+        409,
+        "not_quiescent",
+        "server_listener_unconfirmed",
+    )
+    await _assert_untouched(db_session)
+
+
+async def test_new_window_after_the_request_refuses_the_close(
+    uds: AsyncClient,
+    seeded: None,
+    db_session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+    declaration_heartbeat: _Heartbeat,
+) -> None:
+    """Design v2.5: a heartbeat from another writer (a restart, or the start
+    a pending failure writes) opens a new window; u2 sees it and the close is
+    refused as a recent start."""
+    from spirrow_conclair.services.listener_start import (
+        DECLARATION_LISTENER,
+        record_listener_start,
+    )
+
+    await declaration_heartbeat.stop()
+    async with session_factory() as s:
+        await record_listener_start(s, DECLARATION_LISTENER, TEST_WRITER)
+        await s.commit()
+    declaration_heartbeat.start()
+    status, error_type, details = _err(await _call(uds))
+    assert (status, error_type) == (409, "not_quiescent")
+    assert details["signal"] == "server_recent_start"
+    await _assert_untouched(db_session)
+
+
+async def test_row_lock_timeout_refuses_and_writes_nothing(
+    uds: AsyncClient,
+    seeded: None,
+    db_session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Design v2.6 Obj-7-1: ``lock_timeout`` is set before the row lock; a
+    lock held by another connection past it refuses the close with
+    ``server_listener_unconfirmed`` and the rollback leaves nothing written."""
+    monkeypatch.setattr(operator_end_svc, "LOCK_TIMEOUT", "200ms")
+    async with session_factory() as holder:
+        async with holder.begin():
+            await holder.execute(
+                text("SELECT 1 FROM agent_sessions WHERE cc_session_uuid = :u FOR UPDATE"),
+                {"u": UUID},
+            )
+            status, error_type, details = _err(await _call(uds))
+    assert (status, error_type, details["signal"]) == (
+        409,
+        "not_quiescent",
+        "server_listener_unconfirmed",
+    )
     await _assert_untouched(db_session)
 
 
