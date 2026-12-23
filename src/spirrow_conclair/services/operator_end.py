@@ -373,10 +373,16 @@ async def _next_update(
 ) -> ListenerAvailability:
     while True:
         record = await listener_availability(session, DECLARATION_LISTENER)
-        if record is not None and record.last_seen_at > after:
-            return record
+        # The deadline is checked before a newer record is accepted, and on a
+        # clock read after that record was read, so a poll that resumes late
+        # never accepts an observation past ``AVAILABILITY_GAP_S`` (PR #51
+        # gate round 1, finding 3; pinned by
+        # tests/unit/test_operator_end_quiescence.py::test_confirmation_refuses_a_late_first_observation
+        # and ::test_confirmation_refuses_a_late_second_observation).
         if await _agent_session.db_now(session) - after > timedelta(seconds=AVAILABILITY_GAP_S):
             raise _unconfirmed()
+        if record is not None and record.last_seen_at > after:
+            return record
         await sleep(poll_s)
 
 
@@ -455,7 +461,7 @@ async def check_quiescent(
 
     7a. ``liveness_interval_s`` is not the contract's N (NULL included) ->
         ``quiescence_unverifiable`` (``signal=contract``).
-    7b. ``last_declared_at`` is not more than 3N old on ``db_now`` ->
+    7b. ``last_declared_at`` is not more than 3N old on ``decision_at`` ->
         ``not_quiescent`` (``signal=liveness``). Every declaration takes the
         same row lock, so none lands between this and the close.
     7c. the declaration listener (``main.create_app``, another process) is
@@ -549,7 +555,8 @@ async def operator_end(
     ``authorize_principal`` returned for ``req.authenticated_principal``;
     ``server_uptime_s`` is how long this process has served (step 7c).
     ``ended_at`` / ``closed_at`` are the database clock read once after the
-    lock, the same value the staleness judgement used.
+    lock. That is the close time, not the decision time: staleness is judged
+    at ``confirmation.decision_at`` (u1), which is earlier.
     """
     # Steps 4-6 once without the lock, so a call refused by them is refused
     # at once rather than after the confirmation wait; all of them run again
@@ -565,6 +572,12 @@ async def operator_end(
         raise ChatroomOperatorEndStateError("not_loop", "only a source='loop' row can be closed")
     if pre.ended_at is not None:
         return "already_ended", pre, await _existing_audit_id(session, uuid)
+    # Nothing below may decide on this unlocked snapshot: expire it, and
+    # ``_locked`` loads with ``populate_existing``, so a declaration or close
+    # committed during the confirmation is what the locked checks see (PR #51
+    # gate round 1, finding 1; pinned by
+    # tests/integration/test_api_operator_end.py::test_declaration_committed_during_the_confirmation_is_seen_under_the_lock).
+    session.expire(pre)
     confirmation = await confirm_declaration_listener(session)
     # Before the row lock, in this transaction (design v2.6 Obj-7-1). On a
     # timeout the refusal propagates out of the caller's ``session.begin()``,

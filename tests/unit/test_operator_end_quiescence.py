@@ -715,6 +715,53 @@ async def test_confirmation_refuses_a_writer_change() -> None:
     assert info.value.details["signal"] == "server_listener_unconfirmed"
 
 
+class _JumpingListener(_ClockedListener):
+    """``_ClockedListener`` whose clock advances by ``ticks[i]`` on the i-th
+    read after the request, so one poll can resume late."""
+
+    def __init__(self, records: list[Any], start: datetime, ticks: list[float]) -> None:
+        super().__init__(records, start, 0.0)
+        self.ticks = [timedelta(seconds=t) for t in ticks]
+
+    async def scalar(self, _stmt: Any) -> Any:
+        if not self.started:
+            self.started = True
+            return self.clock
+        self.clock += self.ticks.pop(0) if self.ticks else timedelta(seconds=1)
+        return self.clock
+
+
+async def test_confirmation_refuses_a_late_first_observation() -> None:
+    """PR #51 gate round 1, finding 3: the principal stalls 40 s after the
+    request; the first poll then finds a heartbeat newer than the request.
+    It is past the deadline, so it is refused, not accepted as u1."""
+    req = T0
+    u1 = (T0 - timedelta(hours=1), req + timedelta(seconds=39), "w")
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await _confirm(_JumpingListener([u1], req, ticks=[40.0]))
+    assert info.value.details["signal"] == "server_listener_unconfirmed"
+
+
+async def test_confirmation_refuses_a_late_second_observation() -> None:
+    """Finding 3, second stage: u1 is on time, then the poll for u2 resumes
+    40 s after u1 and finds a newer heartbeat; it is refused."""
+    req = T0
+    u1 = (T0 - timedelta(hours=1), req + timedelta(seconds=1), "w")
+    u2 = (T0 - timedelta(hours=1), req + timedelta(seconds=40), "w")
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await _confirm(_JumpingListener([u1, u2], req, ticks=[2.0, 40.0]))
+    assert info.value.details["signal"] == "server_listener_unconfirmed"
+
+
+async def test_confirmation_accepts_on_time_observations() -> None:
+    """The control for the two tests above: same records, no stall."""
+    req = T0
+    u1 = (T0 - timedelta(hours=1), req + timedelta(seconds=1), "w")
+    u2 = (T0 - timedelta(hours=1), req + timedelta(seconds=11), "w")
+    conf = await _confirm(_JumpingListener([u1, u2], req, ticks=[2.0, 12.0]))
+    assert conf.u2.last_seen_at == u2[1]
+
+
 async def test_confirmation_times_out_without_a_fresh_update() -> None:
     stale = (T0 - timedelta(hours=1), T0 - timedelta(seconds=1), "w")
     with pytest.raises(ChatroomOperatorEndStateError) as info:

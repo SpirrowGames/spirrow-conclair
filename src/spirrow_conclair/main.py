@@ -45,7 +45,10 @@ from spirrow_conclair.web.deps import set_templates
 logger = logging.getLogger(__name__)
 
 #: This process's identity as the declaration listener's availability writer
-#: (0018 ``writer_id``), generated once per startup.
+#: (0018 ``writer_id``), generated once per process, at module import: two
+#: lifespan startups in one process share it, and a forked child inherits
+#: it. Each startup still opens a new window (``record_listener_start``);
+#: the writer check only tells apart processes that imported separately.
 LISTENER_WRITER_ID = str(uuid.uuid4())
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"

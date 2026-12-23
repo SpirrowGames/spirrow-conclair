@@ -16,10 +16,14 @@ inside one window (PR #50 gate round 3). An outage that fails neither a
 beat nor a declaration request reaching this listener goes unseen; it
 refused no declaration that reached it.
 
-Both writes evaluate ``clock_timestamp()`` in the UPDATE itself, after the
-conflicting row's lock is held, so a lock wait never backdates them (PR #50
-gate round 2, finding 2; pinned by
-tests/integration/test_api_operator_end.py::test_contended_listener_start_reads_the_clock_after_the_wait).
+Both writes evaluate ``clock_timestamp()`` after the conflicting row's lock
+is held, so a lock wait never backdates them: the start in its
+``ON CONFLICT DO UPDATE`` branch (PR #50 gate round 2, finding 2; pinned by
+tests/integration/test_api_operator_end.py::test_contended_listener_start_reads_the_clock_after_the_wait),
+the heartbeat the same way, as one upsert (a plain UPDATE can compute its
+values before it waits; PR #51
+gate round 1, finding 2; pinned by
+tests/integration/test_api_operator_end.py::test_contended_heartbeat_reads_the_clock_after_the_wait).
 """
 
 from __future__ import annotations
@@ -27,7 +31,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -79,24 +83,35 @@ async def record_listener_heartbeat(session: AsyncSession, listener: str, writer
     serves declarations but cannot write heartbeats would keep its failure to
     itself while this writer keeps confirming (design v2.6, advisory 3).
     """
+    # One upsert, like the start: PostgreSQL evaluates the conflict branch's
+    # SET after it holds the row lock, so the clock and the gap are read after
+    # any lock wait. A plain UPDATE can compute its values before it waits.
     gap = func.make_interval(0, 0, 0, 0, 0, 0, AVAILABILITY_GAP_S)
-    result = await session.execute(
-        update(ListenerStart)
-        .where(ListenerStart.listener == listener, ListenerStart.writer_id == writer_id)
-        .values(
-            started_at=case(
-                (
-                    ListenerStart.last_seen_at < func.clock_timestamp() - gap,
-                    func.clock_timestamp(),
-                ),
-                else_=ListenerStart.started_at,
-            ),
-            last_seen_at=func.clock_timestamp(),
-        )
-        .execution_options(synchronize_session=False)
+    stmt = pg_insert(ListenerStart).values(
+        listener=listener,
+        started_at=func.clock_timestamp(),
+        last_seen_at=func.clock_timestamp(),
+        writer_id=writer_id,
     )
-    if result.rowcount == 0:
-        await record_listener_start(session, listener, writer_id)
+    await session.execute(
+        stmt.on_conflict_do_update(
+            index_elements=[ListenerStart.listener],
+            set_={
+                "started_at": case(
+                    (
+                        or_(
+                            ListenerStart.writer_id != writer_id,
+                            ListenerStart.last_seen_at < func.clock_timestamp() - gap,
+                        ),
+                        func.clock_timestamp(),
+                    ),
+                    else_=ListenerStart.started_at,
+                ),
+                "last_seen_at": func.clock_timestamp(),
+                "writer_id": writer_id,
+            },
+        )
+    )
 
 
 async def listener_availability(

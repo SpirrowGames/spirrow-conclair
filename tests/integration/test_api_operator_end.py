@@ -1333,3 +1333,78 @@ async def test_declaration_failing_after_the_confirmation_then_retry_is_already_
     r = await client.put(f"/v1/agent_sessions/{UUID}", json={**LOOP, "kind": "declare"})
     assert r.status_code == 409
     assert r.json()["details"] == {"field": "ended_at", "reason": "already_ended"}
+
+
+async def test_declaration_committed_during_the_confirmation_is_seen_under_the_lock(
+    client: AsyncClient,
+    uds: AsyncClient,
+    seeded: None,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #51 gate round 1, finding 1: a declaration that succeeds while
+    step 7c waits lands after the unlocked pre-check read the row. The
+    locked checks must see it (not the pre-check's snapshot), so the close
+    is refused as not quiescent and nothing is written."""
+    real_confirm = operator_end_svc.confirm_declaration_listener
+
+    async def confirm_then_declare(session: AsyncSession, **kw: Any) -> Any:
+        confirmation = await real_confirm(session, **kw)
+        r = await client.put(f"/v1/agent_sessions/{UUID}", json={**LOOP, "kind": "declare"})
+        assert r.status_code == 200, r.text
+        return confirmation
+
+    monkeypatch.setattr(operator_end_svc, "confirm_declaration_listener", confirm_then_declare)
+    status, error_type, details = _err(await _call(uds))
+    assert (status, error_type) == (409, "not_quiescent")
+    assert details["signal"] == "liveness"
+    row = await _row(db_session)
+    assert row.ended_at is None and row.end_reason is None
+
+
+async def test_contended_heartbeat_reads_the_clock_after_the_wait(
+    db_session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """PR #51 gate round 1, finding 2: the previous beat is 10 s old, and a
+    holder of the row lock delays the heartbeat another 6 s, so the real gap
+    crosses ``AVAILABILITY_GAP_S``. The heartbeat must read the clock after
+    the wait: it records a time after the release and opens a new window."""
+    from spirrow_conclair.services.listener_start import (
+        DECLARATION_LISTENER,
+        record_listener_heartbeat,
+    )
+
+    await _listener_started(session_factory, 3600, seen_ago=10.0)
+
+    async def beat() -> None:
+        async with session_factory() as s:
+            await record_listener_heartbeat(s, DECLARATION_LISTENER, TEST_WRITER)
+            await s.commit()
+
+    async with session_factory() as holder:
+        async with holder.begin():
+            await holder.execute(
+                text("SELECT 1 FROM listener_starts WHERE listener = 'declaration' FOR UPDATE")
+            )
+            pid = await _holder_pid(holder)
+            task = asyncio.create_task(beat())
+            sql = text(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' "
+                "AND query ILIKE '%listener_starts%' "
+                "AND CAST(:holder AS integer) = ANY(pg_blocking_pids(pid))"
+            )
+            for _ in range(200):
+                assert not task.done(), "the heartbeat finished without waiting on the lock"
+                async with session_factory() as probe:
+                    if (await probe.scalar(sql, {"holder": pid}) or 0) >= 1:
+                        break
+                await asyncio.sleep(0.05)
+            else:
+                raise AssertionError("the heartbeat never waited on the listener_starts lock")
+            await asyncio.sleep(6.0)
+            released = await holder.scalar(text("SELECT clock_timestamp()"))
+    await task
+    start, seen = await _listener_row(db_session)
+    assert seen >= released
+    assert start >= released, "the wait crossed the gap, so the window must restart"
