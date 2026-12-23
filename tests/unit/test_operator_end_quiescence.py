@@ -8,6 +8,7 @@ tests/integration/test_api_operator_end.py.
 from __future__ import annotations
 
 import ast
+import asyncio
 import inspect
 import json
 import textwrap
@@ -28,6 +29,7 @@ from spirrow_conclair.exceptions import (
 from spirrow_conclair.models import AgentSession
 from spirrow_conclair.schemas.agent_session import DeclareAgentSessionRequest
 from spirrow_conclair.services import agent_session as agent_session_svc
+from spirrow_conclair.services import listener_start as listener_svc
 from spirrow_conclair.services import operator_end as svc
 from spirrow_conclair.services import operator_end_approval as approval_svc
 from spirrow_conclair.services.agent_session import FIXED_COLUMNS, plan_declare
@@ -146,17 +148,30 @@ class _NoDb:
         raise AssertionError(f"the check reached the DB ({name})")
 
 
-_LISTENER_STUB = svc.check_declaration_listener
+class _ListenerOnly(_NoDb):
+    """Answers the one query step 7c makes (the declaration listener's
+    availability record) and fails the test on anything else."""
 
+    def __init__(
+        self, started_at: datetime | None, last_seen_at: datetime, observed_at: datetime
+    ) -> None:
+        self.record = None if started_at is None else (started_at, last_seen_at, "w")
+        # The observation clock is its own value, not the heartbeat's time
+        # (PR #53 gate round 1 advisory), as in ``_Record``.
+        self.now = observed_at
 
-@pytest.fixture(autouse=True)
-def _listener_confirmed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Let the other steps be reached past the always-refusing 7c stub."""
+    async def scalar(self, _stmt: Any) -> Any:
+        # The DB clock check_quiescent reads after the listener record.
+        return self.now
 
-    async def ok(*_a: Any, **_k: Any) -> None:
-        return None
+    async def execute(self, _stmt: Any) -> Any:
+        record = self.record
 
-    monkeypatch.setattr(svc, "check_declaration_listener", ok)
+        class _Result:
+            def first(self) -> Any:
+                return record
+
+        return _Result()
 
 
 async def _check(
@@ -164,8 +179,19 @@ async def _check(
     *,
     now: datetime,
     uptime: float = 10_000.0,
+    listener_start: datetime | None = T0 - timedelta(days=1),
+    observed_at: datetime | None = None,
 ) -> None:
-    await svc.check_quiescent(_NoDb(), row, db_now=now, server_uptime_s=uptime)  # type: ignore[arg-type]
+    # The decision point (u1's DB time) is ``now``; u2 is the record itself.
+    # ``observed_at`` is the DB clock after the locked read (default ``now``).
+    session = _ListenerOnly(listener_start, now, now if observed_at is None else observed_at)
+    u2 = listener_svc.ListenerAvailability(
+        listener_start if listener_start is not None else now, now, "w"
+    )
+    confirmation = svc.ListenerConfirmation(u2, u2)
+    await svc.check_quiescent(  # type: ignore[arg-type]
+        session, row, server_uptime_s=uptime, confirmation=confirmation
+    )
 
 
 @pytest.mark.parametrize("interval", [None, 60, 299, 301])
@@ -192,13 +218,43 @@ async def test_recent_server_start_is_not_quiescent(uptime: float) -> None:
     assert info.value.details == {"code": "not_quiescent", "signal": "server_recent_start"}
 
 
-async def test_declaration_listener_stub_always_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Step 7c's declaration-listener check refuses every close, without
-    reading the DB, until the availability check (design v2.5) lands."""
-    monkeypatch.setattr(svc, "check_declaration_listener", _LISTENER_STUB)
+@pytest.mark.parametrize(
+    "listener_start",
+    [None, T0 + timedelta(seconds=901), T0 + timedelta(seconds=1)],
+)
+async def test_recent_declaration_listener_start_is_not_quiescent(
+    listener_start: datetime | None,
+) -> None:
+    """Step 7c also covers the declaration listener, another process (PR #50
+    gate round 1, finding 2): no record, a window that opened at ``db_now``,
+    or one exactly 3N old refuses even with a long uptime. No record at all
+    is ``server_listener_unconfirmed`` (design v2.5)."""
     with pytest.raises(ChatroomOperatorEndStateError) as info:
-        await _check(_row(identity=None), now=T0 + timedelta(days=30))
-    assert info.value.details == {"code": "not_quiescent", "signal": "server_listener_unconfirmed"}
+        await _check(_row(), now=T0 + timedelta(seconds=901), listener_start=listener_start)
+    signal = "server_listener_unconfirmed" if listener_start is None else "server_recent_start"
+    assert info.value.details == {"code": "not_quiescent", "signal": signal}
+
+
+def test_availability_gap_boundary() -> None:
+    """Exactly ``AVAILABILITY_GAP_S`` since the last heartbeat is still
+    available; one microsecond more is not."""
+    gap = timedelta(seconds=listener_svc.AVAILABILITY_GAP_S)
+    eps = timedelta(microseconds=1)
+    rec = listener_svc.ListenerAvailability(T0 - timedelta(hours=1), T0, "w")
+    assert listener_svc.continuously_available_for(rec, T0 + gap) == timedelta(hours=1) + gap
+    assert listener_svc.continuously_available_for(rec, T0 + gap + eps) is None
+    assert listener_svc.continuously_available_for(None, T0) is None
+    # Round 4, finding 1: a beat missed or delayed past 1.5 intervals.
+    assert listener_svc.AVAILABILITY_GAP_S == 15
+
+
+async def test_declaration_listener_older_than_3n_passes_7c() -> None:
+    """One microsecond past 3N: 7c passes and the next step (7d) decides."""
+    now = T0 + timedelta(seconds=901)
+    started = now - timedelta(seconds=900, microseconds=1)
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await _check(_row(identity=None), now=now, listener_start=started)
+    assert info.value.details == {"code": "quiescence_unverifiable", "signal": "identity"}
 
 
 async def test_null_identity_is_unverifiable() -> None:
@@ -458,3 +514,434 @@ def test_principal_uptime_starts_at_lifespan_startup() -> None:
         assert first is not None and first >= before
     with TestClient(app):
         assert app.state.started_monotonic > first
+
+
+# --- PR #50 gate round 3: the heartbeat in main.lifespan -------------------
+
+
+def _main(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """``spirrow_conclair.main`` builds an app at import time, which reads
+    ``DATABASE_URL``."""
+    monkeypatch.setenv("DATABASE_URL", DB)
+    from spirrow_conclair import main
+
+    return main
+
+
+def _fake_writes(
+    monkeypatch: pytest.MonkeyPatch, fail: set[int], fail_commit: set[int] | None = None
+) -> list[str]:
+    """Return the *committed* listener writes (``start``/``beat``). Write
+    number ``n`` in ``fail`` raises; commit number ``n`` in ``fail_commit``
+    raises and its write is lost."""
+    main = _main(monkeypatch)
+    committed: list[str] = []
+    counts = {"write": 0, "commit": 0}
+
+    class _Session:
+        def __init__(self) -> None:
+            self.pending: list[str] = []
+
+        async def __aenter__(self) -> Any:
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            return None
+
+        async def commit(self) -> None:
+            counts["commit"] += 1
+            if counts["commit"] in (fail_commit or set()):
+                raise ConnectionError("commit lost")
+            committed.extend(self.pending)
+
+    def writer(kind: str) -> Any:
+        async def write(session: Any, _listener: str, _writer_id: str) -> None:
+            counts["write"] += 1
+            if counts["write"] in fail:
+                raise ConnectionError("db down")
+            session.pending.append(kind)
+
+        return write
+
+    monkeypatch.setattr(main, "get_sessionmaker", lambda: _Session)
+    monkeypatch.setattr(main, "record_listener_start", writer("start"))
+    monkeypatch.setattr(main, "record_listener_heartbeat", writer("beat"))
+    monkeypatch.setattr(main, "HEARTBEAT_INTERVAL_S", 0.02)
+    return committed
+
+
+async def _until(cond: Any) -> None:
+    for _ in range(500):
+        if cond():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition never held")
+
+
+async def test_heartbeat_breaks_the_window_after_a_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real lifespan beats while serving; a failed beat makes the next
+    committed write a new window (``start``), then beats resume; the task
+    is gone when the lifespan exits."""
+    main = _main(monkeypatch)
+    writes = _fake_writes(monkeypatch, fail={3})
+    app = main.create_app(Settings(database_url=DB))
+    async with main.lifespan(app):
+        await _until(lambda: len(writes) >= 6)
+        task = app.state.listener_heartbeat
+    assert task.done()
+    # Write 3 raised, so nothing of it was committed.
+    assert writes[:4] == ["start", "beat", "start", "beat"]
+
+
+async def test_lost_commit_makes_the_recovery_a_committed_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 4, finding 3: a heartbeat whose commit fails is not committed,
+    and the next committed write is a new window before beats resume."""
+    main = _main(monkeypatch)
+    writes = _fake_writes(monkeypatch, fail=set(), fail_commit={3})
+    app = main.create_app(Settings(database_url=DB))
+    async with main.lifespan(app):
+        await _until(lambda: len(writes) >= 4)
+    assert writes[:4] == ["start", "beat", "start", "beat"]
+
+
+async def test_failed_declaration_breaks_the_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 5xx on a declaration request sets the flag the heartbeat consumes."""
+    main = _main(monkeypatch)
+    writes = _fake_writes(monkeypatch, fail=set())
+    app = main.create_app(Settings(database_url=DB))
+    async with main.lifespan(app):
+        await _until(lambda: len(writes) >= 2)
+        app.state.declaration_failed = True
+        await _until(lambda: "start" in writes[2:])
+        assert app.state.declaration_failed is False
+    i = writes.index("start", 2)
+    assert writes[i + 1 :] == ["beat"] * len(writes[i + 1 :])
+
+
+def test_declaration_5xx_sets_the_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No DB initialised: the declaration route fails with 500, and the
+    middleware marks it; a GET does not."""
+    main = _main(monkeypatch)
+    app = main.create_app(Settings(database_url=DB))
+    client = TestClient(app, raise_server_exceptions=False)
+    client.get("/v1/agent_sessions?project=p")
+    assert app.state.declaration_failed is False
+    r = client.put(
+        "/v1/agent_sessions/u-1", json={"kind": "start", "project": "p", "source": "hook"}
+    )
+    assert r.status_code >= 500
+    assert app.state.declaration_failed is True
+
+
+async def test_pending_failure_never_produces_a_plain_heartbeat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Design v2.4 section 1: a declaration failure pending when a beat is due
+    turns that beat into a start, so ``last_seen_at`` never advances over the
+    failure inside the old window. Every committed write after the flag is
+    set, up to and including the first one, is a start."""
+    main = _main(monkeypatch)
+    writes = _fake_writes(monkeypatch, fail=set())
+    app = main.create_app(Settings(database_url=DB))
+    async with main.lifespan(app):
+        await _until(lambda: len(writes) >= 2)
+        seen = len(writes)
+        app.state.declaration_failed = True
+        await _until(lambda: len(writes) >= seen + 2)
+    # A beat already past its flag read may commit once more (that is the
+    # race step 7c's second confirmation absorbs); after it, the first write
+    # that read the flag is a start.
+    after = writes[seen:]
+    assert "start" in after[:2]
+    assert after.index("start") <= 1
+
+
+
+# --- step 7c confirmation (design v2.5 / v2.6) -----------------------------
+
+
+class _ClockedListener(_NoDb):
+    """A scripted DB for ``confirm_declaration_listener``: each poll returns
+    the next record of ``records`` and the DB clock advances by ``tick``."""
+
+    def __init__(self, records: list[Any], start: datetime, tick: float) -> None:
+        self.records = list(records)
+        self.clock = start
+        self.tick = timedelta(seconds=tick)
+        self.started = False
+
+    async def scalar(self, _stmt: Any) -> Any:
+        if not self.started:
+            self.started = True
+            return self.clock
+        self.clock += self.tick
+        return self.clock
+
+    async def execute(self, _stmt: Any) -> Any:
+        record = self.records.pop(0) if len(self.records) > 1 else self.records[0]
+
+        class _Result:
+            def first(self) -> Any:
+                return record
+
+        return _Result()
+
+
+async def _no_sleep(_s: float) -> None:
+    return None
+
+
+async def _confirm(session: Any) -> Any:
+    return await svc.confirm_declaration_listener(session, sleep=_no_sleep, poll_s=0)
+
+
+async def test_confirmation_waits_for_a_second_update_after_the_request() -> None:
+    """The gate's T0-T4 order (msg-229): a plain beat chosen before a
+    failure commits after the request (u1, old window); the next beat read
+    the flag and opened a new window (u2). The confirmation returns u2's new
+    window, so the locked check refuses it as too recent."""
+    req = T0 + timedelta(hours=2)
+    old = T0
+    u1 = (old, req + timedelta(seconds=2), "w")
+    u2 = (req + timedelta(seconds=12), req + timedelta(seconds=12), "w")
+    session = _ClockedListener([None, u1, u2], req, tick=1.0)
+    # The first poll sees nothing new (``None`` stands for the old record).
+    session.records[0] = (old, req - timedelta(seconds=5), "w")
+    conf = await _confirm(session)
+    assert conf.u1.last_seen_at == u1[1]
+    assert conf.u2.started_at == u2[0]
+    assert conf.decision_at - conf.u2.started_at < svc.stale_after(svc.LIVENESS_INTERVAL_S)
+
+
+async def test_confirmation_refuses_a_writer_change() -> None:
+    req = T0
+    u1 = (T0 - timedelta(hours=1), req + timedelta(seconds=1), "a")
+    u2 = (T0 - timedelta(hours=1), req + timedelta(seconds=11), "b")
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await _confirm(_ClockedListener([u1, u2], req, tick=1.0))
+    assert info.value.details["signal"] == "server_listener_unconfirmed"
+
+
+class _JumpingListener(_ClockedListener):
+    """``_ClockedListener`` whose clock advances by ``ticks[i]`` on the i-th
+    read after the request, so one poll can resume late."""
+
+    def __init__(self, records: list[Any], start: datetime, ticks: list[float]) -> None:
+        super().__init__(records, start, 0.0)
+        self.ticks = [timedelta(seconds=t) for t in ticks]
+        self.polls = 0
+
+    async def execute(self, stmt: Any) -> Any:
+        self.polls += 1
+        return await super().execute(stmt)
+
+    async def scalar(self, _stmt: Any) -> Any:
+        if not self.started:
+            self.started = True
+            return self.clock
+        self.clock += self.ticks.pop(0) if self.ticks else timedelta(seconds=1)
+        return self.clock
+
+
+async def test_confirmation_refuses_a_late_first_observation() -> None:
+    """PR #51 gate round 1, finding 3: the principal stalls 40 s after the
+    request; the first poll then finds a heartbeat newer than the request.
+    It is past the deadline, so it is refused, not accepted as u1."""
+    req = T0
+    u1 = (T0 - timedelta(hours=1), req + timedelta(seconds=39), "w")
+    # A timely u2 follows, so wrongly accepting u1 would succeed instead of
+    # reaching this refusal through a second-stage timeout (round 2 advisory).
+    u2 = (T0 - timedelta(hours=1), req + timedelta(seconds=40.5), "w")
+    session = _JumpingListener([u1, u2], req, ticks=[40.0, 1.0])
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await _confirm(session)
+    assert info.value.details["signal"] == "server_listener_unconfirmed"
+    assert session.polls == 1, "refused on the first poll, before u2 was read"
+
+
+async def test_confirmation_refuses_a_late_second_observation() -> None:
+    """Finding 3, second stage: u1 is on time, then the poll for u2 resumes
+    40 s after u1 and finds a newer heartbeat; it is refused."""
+    req = T0
+    u1 = (T0 - timedelta(hours=1), req + timedelta(seconds=1), "w")
+    u2 = (T0 - timedelta(hours=1), req + timedelta(seconds=40), "w")
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await _confirm(_JumpingListener([u1, u2], req, ticks=[2.0, 40.0]))
+    assert info.value.details["signal"] == "server_listener_unconfirmed"
+
+
+async def test_confirmation_accepts_on_time_observations() -> None:
+    """The control for the two tests above: same records, no stall."""
+    req = T0
+    u1 = (T0 - timedelta(hours=1), req + timedelta(seconds=1), "w")
+    u2 = (T0 - timedelta(hours=1), req + timedelta(seconds=11), "w")
+    conf = await _confirm(_JumpingListener([u1, u2], req, ticks=[2.0, 12.0]))
+    assert conf.u2.last_seen_at == u2[1]
+
+
+async def test_confirmation_times_out_without_a_fresh_update() -> None:
+    stale = (T0 - timedelta(hours=1), T0 - timedelta(seconds=1), "w")
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await _confirm(_ClockedListener([stale], T0, tick=1.0))
+    assert info.value.details["signal"] == "server_listener_unconfirmed"
+
+
+def _conf(u1_at: datetime, started: datetime) -> Any:
+    u1 = listener_svc.ListenerAvailability(started, u1_at, "w")
+    u2 = listener_svc.ListenerAvailability(started, u1_at + timedelta(seconds=10), "w")
+    return svc.ListenerConfirmation(u1, u2)
+
+
+class _Record(_NoDb):
+    """Answers the locked listener read with ``record`` and the DB clock read
+    after it with ``now``, logging the order of the two."""
+
+    def __init__(self, record: Any, now: datetime) -> None:
+        self.record = record
+        self.now = now
+        self.calls: list[str] = []
+
+    async def scalar(self, _stmt: Any) -> Any:
+        self.calls.append("clock")
+        return self.now
+
+    async def execute(self, _stmt: Any) -> Any:
+        self.calls.append("listener")
+        record = self.record
+
+        class _Result:
+            def first(self) -> Any:
+                return record
+
+        return _Result()
+
+
+async def test_liveness_is_judged_at_u1_not_at_the_locked_check() -> None:
+    """Obj-6-1 (msg-231): last declaration 899 s before u1 but 903 s before
+    the locked check is refused; the 3N must hold at u1."""
+    declared = T0
+    u1_at = declared + timedelta(seconds=899)
+    conf = _conf(u1_at, T0 - timedelta(days=1))
+    session = _Record((conf.u2.started_at, conf.u2.last_seen_at, "w"), declared + timedelta(seconds=903))
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await svc.check_quiescent(  # type: ignore[arg-type]
+            session,
+            _row(last_declared_at=declared),
+            server_uptime_s=10_000.0,
+            confirmation=conf,
+        )
+    assert info.value.details["signal"] == "liveness"
+
+
+async def test_locked_check_more_than_gap_after_u1_is_refused() -> None:
+    """Obj-6-2 (msg-231): the limit runs from u1's DB time to the locked
+    check, so a delayed u2 write plus a lock wait cannot stretch it."""
+    u1_at = T0 + timedelta(hours=1)
+    conf = _conf(u1_at, T0 - timedelta(days=1))
+    session = _Record((conf.u2.started_at, conf.u2.last_seen_at, "w"), u1_at + timedelta(seconds=listener_svc.AVAILABILITY_GAP_S + 1))
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await svc.check_quiescent(  # type: ignore[arg-type]
+            session,
+            _row(last_declared_at=T0 - timedelta(days=1)),
+            server_uptime_s=10_000.0,
+            confirmation=conf,
+        )
+    assert info.value.details["signal"] == "server_listener_unconfirmed"
+
+
+async def test_locked_check_refuses_a_window_changed_since_u2() -> None:
+    u1_at = T0 + timedelta(hours=1)
+    conf = _conf(u1_at, T0 - timedelta(days=1))
+    session = _Record((u1_at + timedelta(seconds=11), u1_at + timedelta(seconds=11), "w"), u1_at + timedelta(seconds=12))
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await svc.check_quiescent(  # type: ignore[arg-type]
+            session,
+            _row(last_declared_at=T0 - timedelta(days=1)),
+            server_uptime_s=10_000.0,
+            confirmation=conf,
+        )
+    assert info.value.details["signal"] == "server_listener_unconfirmed"
+
+
+# --- PR #52 gate round 1 ------------------------------------------------------
+
+
+async def test_locked_check_reads_the_clock_after_the_listener_record() -> None:
+    """Finding 1: u1 at 0 s and u2 at 10 s; the listener then stops and the
+    locked read stalls until 31 s, while the DB still holds u2. The freshness
+    checks run on the clock read after that record, so the close is refused."""
+    u1_at = T0 + timedelta(hours=1)
+    conf = _conf(u1_at, T0 - timedelta(days=1))
+    session = _Record(
+        (conf.u2.started_at, conf.u2.last_seen_at, "w"), u1_at + timedelta(seconds=31)
+    )
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await svc.check_quiescent(  # type: ignore[arg-type]
+            session,
+            _row(last_declared_at=T0 - timedelta(days=1)),
+            server_uptime_s=10_000.0,
+            confirmation=conf,
+        )
+    assert info.value.details["signal"] == "server_listener_unconfirmed"
+    assert session.calls == ["listener", "clock"]
+
+
+async def test_locked_check_judges_the_window_age_on_u2_not_u1() -> None:
+    """Finding 2: u1 is in an old window, u2 in a window opened after the
+    request (a restart between the two observations), and the locked read
+    still returns u2. The window age is taken from u2, so it is refused as a
+    recent start; judged on u1's day-old window this step would pass."""
+    u1_at = T0 + timedelta(hours=1)
+    u1 = listener_svc.ListenerAvailability(T0 - timedelta(days=1), u1_at, "w")
+    new_start = u1_at + timedelta(seconds=5)
+    u2 = listener_svc.ListenerAvailability(new_start, u1_at + timedelta(seconds=10), "w")
+    conf = svc.ListenerConfirmation(u1, u2)
+    session = _Record((u2.started_at, u2.last_seen_at, "w"), u1_at + timedelta(seconds=11))
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await svc.check_quiescent(  # type: ignore[arg-type]
+            session,
+            _row(last_declared_at=T0 - timedelta(days=1)),
+            server_uptime_s=10_000.0,
+            confirmation=conf,
+        )
+    assert info.value.details["signal"] == "server_recent_start"
+    assert session.calls == ["listener", "clock"]
+
+
+async def _stale_locked_heartbeat_check(locked_age_s: float) -> None:
+    """u1 (the decision point) is 10 s before the observation, inside the
+    gap; the locked record keeps u2's window and writer, and its heartbeat is
+    ``locked_age_s`` old when the clock is read after it."""
+    u1_at = T0 + timedelta(hours=1)
+    conf = _conf(u1_at, T0 - timedelta(days=1))
+    observed_at = u1_at + timedelta(seconds=10)
+    session = _Record(
+        (conf.u2.started_at, observed_at - timedelta(seconds=locked_age_s), "w"), observed_at
+    )
+    await svc.check_quiescent(  # type: ignore[arg-type]
+        session,
+        _row(last_declared_at=T0 - timedelta(days=1), identity=None),
+        server_uptime_s=10_000.0,
+        confirmation=conf,
+    )
+
+
+async def test_stale_locked_heartbeat_is_refused_within_the_decision_gap() -> None:
+    """PR #53 gate round 2: the decision-to-observation interval (10 s) is
+    within ``AVAILABILITY_GAP_S``, so only the locked heartbeat's freshness
+    (``continuously_available_for``) can refuse here."""
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await _stale_locked_heartbeat_check(listener_svc.AVAILABILITY_GAP_S + 1)
+    assert info.value.details["signal"] == "server_listener_unconfirmed"
+
+
+async def test_fresh_locked_heartbeat_passes_step_7c() -> None:
+    """Control for the test above: the same inputs with a heartbeat inside
+    the gap pass 7c and stop at 7d (the row has no identity)."""
+    with pytest.raises(ChatroomOperatorEndStateError) as info:
+        await _stale_locked_heartbeat_check(listener_svc.AVAILABILITY_GAP_S - 1)
+    assert info.value.details["signal"] == "identity"
