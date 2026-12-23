@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import dataclasses
 import json
 import logging
 import time
@@ -631,6 +632,7 @@ async def test_operator_end_commits_first_then_put_end_is_already_set(
     seeded: None,
     db_session: AsyncSession,
     session_factory: async_sessionmaker[AsyncSession],
+    declaration_heartbeat: _Heartbeat,
 ) -> None:
     async with session_factory() as first:
         async with first.begin():
@@ -733,9 +735,10 @@ async def test_3n_boundary_on_one_pinned_db_clock(
     offset: timedelta,
     closes: bool,
 ) -> None:
-    """The judgement reads the DB clock in one place (``agent_session.db_now``);
-    pinned here, ``last_declared_at = db_now - 900 s`` is refused and one
-    microsecond older closes (v2.2 Obj-3-6)."""
+    """The judgement reads the DB clock in one place (``agent_session.db_now``)
+    and judges liveness at u1 (design v2.5 Obj-6-1); both pinned here,
+    ``last_declared_at = u1 - 900 s`` is refused and one microsecond older
+    closes (v2.2 Obj-3-6)."""
     pinned = await db_session.scalar(text("SELECT clock_timestamp()"))
     await db_session.execute(
         text("UPDATE agent_sessions SET last_declared_at = :t WHERE cc_session_uuid = :u"),
@@ -746,7 +749,16 @@ async def test_3n_boundary_on_one_pinned_db_clock(
     async def fixed(_session: AsyncSession) -> Any:
         return pinned
 
+    real_confirm = operator_end_svc.confirm_declaration_listener
+
+    async def confirm_at_pinned(session: AsyncSession, **kw: Any) -> Any:
+        conf = await real_confirm(session, **kw)
+        return operator_end_svc.ListenerConfirmation(
+            dataclasses.replace(conf.u1, last_seen_at=pinned), conf.u2
+        )
+
     monkeypatch.setattr(agent_session_svc, "db_now", fixed)
+    monkeypatch.setattr(operator_end_svc, "confirm_declaration_listener", confirm_at_pinned)
     resp = await _call(uds)
     if closes:
         assert resp.status_code == 200 and resp.json()["result"] == "ended", resp.text
@@ -777,7 +789,9 @@ async def test_row_outside_the_contract_is_unverifiable(
     assert await _audits(db_session) == 0
 
 
-async def test_recent_server_start_is_not_quiescent(seeded: None, db_session: AsyncSession) -> None:
+async def test_recent_server_start_is_not_quiescent(
+    seeded: None, db_session: AsyncSession, declaration_heartbeat: _Heartbeat
+) -> None:
     async with _make_uds(uptime_s=0.0)() as uds:
         status, error_type, details = _err(await _call(uds))
     assert (status, error_type, details["signal"]) == (409, "not_quiescent", "server_recent_start")
@@ -972,6 +986,7 @@ async def test_mismatched_approval_refuses_the_call(
 
 async def test_matched_approval_enables_the_call(
     seeded: None,
+    declaration_heartbeat: _Heartbeat,
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
