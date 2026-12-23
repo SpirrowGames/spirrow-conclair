@@ -28,8 +28,8 @@ class ListenerStart(Base):
     started_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
     #: Last heartbeat.
     last_seen_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
-    #: The process that owns the row: a uuid generated at each startup
-    #: (``main.LISTENER_WRITER_ID``).
+    #: The listener's writer identity; how it is generated is documented at
+    #: ``main.LISTENER_WRITER_ID``.
     writer_id: Mapped[str] = mapped_column(Text, nullable=False)
 
     __table_args__ = (

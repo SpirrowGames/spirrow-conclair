@@ -1408,3 +1408,39 @@ async def test_contended_heartbeat_reads_the_clock_after_the_wait(
     start, seen = await _listener_row(db_session)
     assert seen >= released
     assert start >= released, "the wait crossed the gap, so the window must restart"
+
+
+@pytest.mark.parametrize(("after_s", "restarts"), [(15.0, False), (15.000001, True)])
+async def test_heartbeat_gap_and_stored_time_use_one_clock_reading(
+    db_session: AsyncSession,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    after_s: float,
+    restarts: bool,
+) -> None:
+    """PR #51 gate round 2, finding 1: the heartbeat reads the DB clock once
+    and uses that reading both to judge the gap and as the stored
+    ``last_seen_at``. Pinned at the 15 s boundary with a controlled reading:
+    exactly 15 s keeps the window, one microsecond more restarts it at that
+    same reading."""
+    from datetime import timedelta
+
+    from spirrow_conclair.services import listener_start as listener_svc
+
+    await _listener_started(session_factory, 3600, seen_ago=1.0)
+    start0, seen0 = await _listener_row(db_session)
+    pinned = seen0 + timedelta(seconds=after_s)
+
+    async def fixed_clock(_session: AsyncSession) -> Any:
+        return pinned
+
+    monkeypatch.setattr(listener_svc, "_locked_clock", fixed_clock)
+    async with session_factory() as s:
+        await listener_svc.record_listener_heartbeat(
+            s, listener_svc.DECLARATION_LISTENER, TEST_WRITER
+        )
+        await s.commit()
+    db_session.expire_all()
+    start, seen = await _listener_row(db_session)
+    assert seen == pinned
+    assert start == (pinned if restarts else start0)

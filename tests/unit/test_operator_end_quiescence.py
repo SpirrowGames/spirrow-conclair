@@ -737,9 +737,14 @@ async def test_confirmation_refuses_a_late_first_observation() -> None:
     It is past the deadline, so it is refused, not accepted as u1."""
     req = T0
     u1 = (T0 - timedelta(hours=1), req + timedelta(seconds=39), "w")
+    # A timely u2 follows, so wrongly accepting u1 would succeed instead of
+    # reaching this refusal through a second-stage timeout (round 2 advisory).
+    u2 = (T0 - timedelta(hours=1), req + timedelta(seconds=40.5), "w")
+    session = _JumpingListener([u1, u2], req, ticks=[40.0, 1.0])
     with pytest.raises(ChatroomOperatorEndStateError) as info:
-        await _confirm(_JumpingListener([u1], req, ticks=[40.0]))
+        await _confirm(session)
     assert info.value.details["signal"] == "server_listener_unconfirmed"
+    assert session.records == [u2], "refused on the first poll, before u2 was read"
 
 
 async def test_confirmation_refuses_a_late_second_observation() -> None:

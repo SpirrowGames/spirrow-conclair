@@ -51,7 +51,7 @@ def upgrade() -> None:
         sa.Column("listener", sa.Text, primary_key=True),
         sa.Column("started_at", TIMESTAMP(timezone=True), nullable=False),
         sa.Column("last_seen_at", TIMESTAMP(timezone=True), nullable=False),
-        # The process that owns the row (a uuid generated at each startup).
+        # The listener's writer identity (see main.LISTENER_WRITER_ID).
         sa.Column("writer_id", sa.Text, nullable=False),
         sa.CheckConstraint("listener IN ('declaration')", name="listener_starts_listener_check"),
     )
