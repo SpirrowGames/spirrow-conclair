@@ -20,7 +20,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, status
-from sqlalchemy import func, select, text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from spirrow_conclair.api import messages as messages_api
@@ -88,12 +88,34 @@ def check_title_and_content(title: str, content: str) -> None:
             details={"fields": ["title"]},
         )
     for name, value in (("title", title), ("content", content)):
+        if not _text_ok(value):
+            raise ChatroomRelayUnprocessableError(
+                "RelayIdentifierNotRepresentable",
+                f"{name} contains NUL or text that is not valid Unicode",
+                details={"fields": [name]},
+            )
         if RELAY_MARKER in value.lower():
             raise ChatroomRelayUnprocessableError(
                 "RelayMarkerInBody",
                 f"{name} must not contain '{RELAY_MARKER}'; the server writes the header",
                 details={"fields": [name]},
             )
+
+
+def clock() -> datetime:
+    """Server time; read only after the locks are held (module-level so tests can advance it)."""
+    return datetime.now(UTC)
+
+
+def _text_ok(value: str) -> bool:
+    """No NUL (PostgreSQL text cannot store it) and UTF-8 encodable (no lone surrogates)."""
+    if "\x00" in value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 async def take_project_locks(session: AsyncSession, projects: set[str]) -> None:
@@ -112,19 +134,32 @@ async def take_global_lock(session: AsyncSession) -> None:
 
 async def _count_opens(
     session: AsyncSession, *, since: datetime, origin: tuple[str, str] | None
-) -> tuple[int, datetime | None]:
-    """Stage-1 opens since ``since``: (count, oldest timestamp in window)."""
-    query = select(func.count(), func.min(Message.timestamp)).where(
-        Message.relay_origin["kind"].astext == RELAY_KIND_OPEN,
-        Message.timestamp > since,
+) -> list[datetime]:
+    """Stage-1 open timestamps since ``since``, oldest first."""
+    query = (
+        select(Message.timestamp)
+        .where(
+            Message.relay_origin["kind"].astext == RELAY_KIND_OPEN,
+            Message.timestamp > since,
+        )
+        .order_by(Message.timestamp)
     )
     if origin is not None:
         query = query.where(
             Message.relay_origin["project"].astext == origin[0],
             Message.relay_origin["thread_id"].astext == origin[1],
         )
-    row = (await session.execute(query)).one()
-    return int(row[0]), row[1]
+    return list((await session.execute(query)).scalars())
+
+
+def next_free_at(stamps: list[datetime], limit: int) -> datetime | None:
+    """When a slot frees: after ``used - limit + 1`` opens leave the window.
+
+    Pinned by ``tests/unit/test_relay_open_limits.py::test_next_free_at_after_limit_reduction``.
+    """
+    if limit <= 0 or len(stamps) < limit:
+        return None
+    return stamps[len(stamps) - limit] + WINDOW
 
 
 async def check_limits(
@@ -142,8 +177,10 @@ async def check_limits(
         ("per_origin", per_origin, (project, origin_id)),
         ("global", global_limit, None),
     ):
-        used, oldest = await _count_opens(session, since=since, origin=origin)
+        stamps = await _count_opens(session, since=since, origin=origin)
+        used = len(stamps)
         if used >= limit:
+            free_at = next_free_at(stamps, limit)
             raise ChatroomRelayStateError(
                 "RelayOpenRateLimited",
                 f"relay-open {scope} limit reached ({used}/{limit} in 24h)",
@@ -151,9 +188,7 @@ async def check_limits(
                     "scope": scope,
                     "limit": limit,
                     "used": used,
-                    "next_free_at": (oldest + WINDOW).isoformat()
-                    if (oldest is not None and limit > 0)
-                    else None,
+                    "next_free_at": free_at.isoformat() if free_at else None,
                 },
             )
 
@@ -214,8 +249,6 @@ async def relay_open(
         "head_msg_id": body.head_msg_id,
         "persona": body.persona,
     }
-    now = datetime.now(UTC)
-
     async with session.begin():
         origin = await integrity_svc.fetch_thread_or_raise(
             session, project=project, thread_id=origin_id
@@ -225,6 +258,9 @@ async def relay_open(
         # 2. project advisory lock(s), ascending name. 3. global lock.
         await take_project_locks(session, {project})
         await take_global_lock(session)
+        # Clock read after every lock is held: the rolling window and the
+        # stored timestamp both reflect when this open was serialised.
+        now = clock()
 
         try:
             integrity_svc.assert_thread_writable(origin)

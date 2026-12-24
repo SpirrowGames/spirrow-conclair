@@ -40,8 +40,15 @@ def upgrade() -> None:
     bind = op.get_bind()
     clashing = bind.execute(
         sa.text(
-            "SELECT project, thread_id FROM threads "
-            "WHERE tags @> CAST(:tag AS jsonb) ORDER BY project, thread_id"
+            # A thread the relay opened itself (msg-001 carries server-written
+            # relay_origin of an open kind) legitimately has the tag, e.g.
+            # after a downgrade to 0018 and a re-upgrade; only other threads clash.
+            "SELECT t.project, t.thread_id FROM threads t "
+            "WHERE t.tags @> CAST(:tag AS jsonb) AND NOT EXISTS ("
+            "SELECT 1 FROM messages m WHERE m.project = t.project "
+            "AND m.thread_id = t.thread_id AND m.msg_id = 'msg-001' "
+            "AND m.relay_origin->>'kind' IN ('open', 'approved-open')) "
+            "ORDER BY t.project, t.thread_id"
         ),
         {"tag": f'["{RESERVED_TAG}"]'},
     ).all()
@@ -50,7 +57,7 @@ def upgrade() -> None:
         raise RuntimeError(
             f"migration 0019: the tag {RESERVED_TAG!r} is reserved for "
             f"relay-opened threads, but these threads already carry it: {names}. "
-            "Remove the tag from them (or record why it is there) and rerun."
+            "Remove the tag from them and rerun."
         )
     op.execute(
         f"CREATE UNIQUE INDEX {RELAY_OPEN_DECISION_UNIQUE} ON messages "

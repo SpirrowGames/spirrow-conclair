@@ -30,14 +30,16 @@ async def uds(client: AsyncClient) -> AsyncIterator[AsyncClient]:
         yield c
 
 
-async def _origin(client: AsyncClient, thread_id: str = "T-O", *, nxt: str = "Bohr") -> str:
+async def _origin(
+    client: AsyncClient, thread_id: str = "T-O", *, nxt: str = "Bohr", project: str = PROJECT
+) -> str:
     resp = await client.post(
-        f"/v1/projects/{PROJECT}/threads",
+        f"/v1/projects/{project}/threads",
         json={"thread_id": thread_id, "title": "o", "owner": "Fermi", "propose_content": "p"},
     )
     assert resp.status_code == 201, resp.text
     resp = await client.post(
-        f"/v1/projects/{PROJECT}/threads/{thread_id}/messages",
+        f"/v1/projects/{project}/threads/{thread_id}/messages",
         json={"type": "answer", "author": "Einstein", "content": "go", "next_participant": nxt},
     )
     assert resp.status_code == 201, resp.text
@@ -59,8 +61,9 @@ def _body(head: str, **over: Any) -> dict[str, Any]:
 
 
 async def _open(uds: AsyncClient, head: str, *, origin: str = "T-O", **over: Any):  # type: ignore[no-untyped-def]
+    project = over.get("project", PROJECT)
     return await uds.post(
-        f"/v1/projects/{PROJECT}/threads/{origin}/relay-open", json=_body(head, **over)
+        f"/v1/projects/{project}/threads/{origin}/relay-open", json=_body(head, **over)
     )
 
 
@@ -168,8 +171,12 @@ async def test_per_origin_limit(client: AsyncClient) -> None:
         assert (await _open(uds, head)).status_code == 201
         resp = await client.post(
             f"/v1/projects/{PROJECT}/threads/T-O/messages",
-            json={"type": "answer", "author": "Einstein", "content": "again",
-                  "next_participant": "Bohr"},
+            json={
+                "type": "answer",
+                "author": "Einstein",
+                "content": "again",
+                "next_participant": "Bohr",
+            },
         )
         head2 = resp.json()["msg"]["msg_id"]
         resp = await _open(uds, head2, thread_id="T-NEW2")
@@ -189,20 +196,57 @@ async def test_zero_limit_stops_every_open(client: AsyncClient, setting: str) ->
 
 
 @pytest.mark.asyncio
-async def test_two_opens_at_the_global_limit_only_one_passes(client: AsyncClient) -> None:
-    """v1 §4: the global lock serialises the count, so the edge admits one."""
+async def test_two_opens_at_the_global_limit_only_one_passes(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v1 §4: the global lock serialises the count, so the edge admits one.
+
+    The two opens are in different projects, so their project advisory locks
+    do not serialise them; both are held at a barrier after their own project
+    lock and before the global lock, so only the global lock can order them.
+    """
     import asyncio
 
+    from spirrow_conclair.api import relay_open as relay_open_mod
+
+    real = relay_open_mod.take_project_locks
+    barrier = asyncio.Barrier(2)
+
+    async def held(session, projects):  # type: ignore[no-untyped-def]
+        await real(session, projects)
+        await asyncio.wait_for(barrier.wait(), timeout=10)
+
+    monkeypatch.setattr(relay_open_mod, "take_project_locks", held)
+    other = PROJECT + "-2"
     app = _app(relay_open_global_24h=1)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://p") as uds:
         h1 = await _origin(client, "T-O1")
-        h2 = await _origin(client, "T-O2")
+        h2 = await _origin(client, "T-O2", project=other)
         r1, r2 = await asyncio.gather(
             _open(uds, h1, origin="T-O1", thread_id="T-N1"),
-            _open(uds, h2, origin="T-O2", thread_id="T-N2"),
+            _open(uds, h2, origin="T-O2", thread_id="T-N2", project=other),
         )
     codes = sorted([r1.status_code, r2.status_code])
     assert codes == [201, 409], (r1.text, r2.text)
     loser = r1 if r1.status_code == 409 else r2
     assert loser.json()["error_type"] == "RelayOpenRateLimited"
     assert loser.json()["details"]["scope"] == "global"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "over",
+    [{"title": "a\x00b"}, {"content": "a\x00b"}, {"content": "a\ud800b"}],
+)
+async def test_nul_or_lone_surrogate_is_refused_before_write(
+    client: AsyncClient, uds: AsyncClient, over: dict[str, str]
+) -> None:
+    head = await _origin(client)
+    resp = await _open(uds, head, **over)
+    # The NUL cases reach the route's own check; a lone surrogate may already
+    # be refused by request validation. Either way: 422 and nothing written.
+    assert resp.status_code == 422, resp.text
+    if "\x00" in "".join(over.values()):
+        assert resp.json()["error_type"] == "RelayIdentifierNotRepresentable", resp.text
+    view = await client.get(f"/v1/projects/{PROJECT}/threads/T-NEW")
+    assert view.status_code == 404

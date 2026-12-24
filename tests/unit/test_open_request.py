@@ -58,6 +58,20 @@ def test_sha_is_over_the_canonical_form() -> None:
         (_body({**_REQ, "content": "<!-- MINDWIRE:RELAY v1 -->"}), "bad_content"),
         (_body({**_REQ, "content": ""}), "bad_content"),
         (_body({**_REQ, "content": "x\nnext: fermi"}), "forbidden_handoff"),
+        # ASCII escapes in the stored text: a lone surrogate cannot be
+        # UTF-8 encoded for the digest, and NUL cannot be stored.
+        (
+            _body('{"project":"other","thread_id":"T-new","title":"t","content":"x\\ud800"}'),
+            "malformed_unicode",
+        ),
+        (
+            _body('{"project":"other","thread_id":"T-new","title":"t\\u0000","content":"x"}'),
+            "nul_in_text",
+        ),
+        (
+            _body('{"project":"other","thread_id":"T-new","title":"t","content":"x\\u0000"}'),
+            "nul_in_text",
+        ),
     ],
 )
 def test_invalid_requests(body: str, reason: str) -> None:

@@ -27,7 +27,7 @@ person's), with the deciding principal recorded in ``authenticated_principal``.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Query, status
@@ -37,6 +37,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from spirrow_conclair.api import messages as messages_api
+from spirrow_conclair.api import relay_open as relay_open_api
 from spirrow_conclair.api.relay import (
     ProjectPath,
     SettingsFromApp,
@@ -48,7 +49,7 @@ from spirrow_conclair.api.relay_open import (
     take_global_lock,
     take_project_locks,
 )
-from spirrow_conclair.config import Settings, get_settings
+from spirrow_conclair.config import Settings
 from spirrow_conclair.db import SessionDep
 from spirrow_conclair.exceptions import (
     ChatroomRelayPermissionError,
@@ -107,33 +108,44 @@ async def _locked_request(
     session: AsyncSession,
     body: RelayOpenDecisionRequest,
     settings: Settings,
-    now: datetime,
-) -> tuple[Thread, RequestState]:
-    """Steps 1-5, inside the caller's transaction."""
+) -> tuple[Thread, RequestState, datetime]:
+    """Steps 1-5, inside the caller's transaction.
+
+    The first read under the origin lock only finds the destination project
+    so its lock can be taken; the authoritative state (expiry included) is
+    derived again with a clock read after every lock is held.
+    """
     origin = await integrity_svc.fetch_thread_or_raise(
         session, project=body.origin_project, thread_id=body.origin_thread
     )
     await messages_api.lock_thread(session, origin)
     ttl = timedelta(days=settings.relay_open_request_ttl_days)
-    states = await request_states(
-        session,
-        project=body.origin_project,
-        thread_id=body.origin_thread,
-        now=now,
-        ttl=ttl,
-        only_msg_id=body.request_msg_id,
-    )
-    if not states or states[0].request is None:
-        raise ChatroomRelayUnprocessableError(
-            "RelayRequestNotFound",
-            f"{body.request_msg_id} in {body.origin_project}/{body.origin_thread} "
-            "is not a valid open request",
-            details={"invalid": states[0].invalid if states else None},
+
+    async def _state(now: datetime) -> RequestState:
+        states = await request_states(
+            session,
+            project=body.origin_project,
+            thread_id=body.origin_thread,
+            now=now,
+            ttl=ttl,
+            only_msg_id=body.request_msg_id,
         )
-    state = states[0]
-    assert state.request is not None
-    await take_project_locks(session, {body.origin_project, state.request.project})
+        if not states or states[0].request is None:
+            raise ChatroomRelayUnprocessableError(
+                "RelayRequestNotFound",
+                f"{body.request_msg_id} in {body.origin_project}/{body.origin_thread} "
+                "is not a valid open request",
+                details={"invalid": states[0].invalid if states else None},
+            )
+        return states[0]
+
+    first = await _state(relay_open_api.clock())
+    assert first.request is not None
+    await take_project_locks(session, {body.origin_project, first.request.project})
     await take_global_lock(session)
+    now = relay_open_api.clock()
+    state = await _state(now)
+    assert state.request is not None
     if state.request.sha256() != body.request_sha256:
         raise ChatroomRelayStateError(
             "RelayRequestShaMismatch",
@@ -154,7 +166,7 @@ async def _locked_request(
             f"origin thread '{body.origin_thread}' is {origin.status}",
             details={"status": origin.status},
         ) from exc
-    return origin, state
+    return origin, state, now
 
 
 async def _report(
@@ -212,10 +224,9 @@ async def approve(
     body: RelayOpenDecisionRequest, session: SessionDep, settings: SettingsFromApp
 ) -> RelayOpenDecisionResponse:
     _check_decider(body, settings)
-    now = datetime.now(UTC)
     try:
         async with session.begin():
-            origin, state = await _locked_request(session, body, settings, now)
+            origin, state, now = await _locked_request(session, body, settings)
             req = state.request
             assert req is not None
             dest_has_threads = await session.scalar(
@@ -340,10 +351,9 @@ async def reject(
     body: RelayOpenDecisionRequest, session: SessionDep, settings: SettingsFromApp
 ) -> RelayOpenDecisionResponse:
     _check_decider(body, settings)
-    now = datetime.now(UTC)
     try:
         async with session.begin():
-            origin, _state = await _locked_request(session, body, settings, now)
+            origin, _state, _now = await _locked_request(session, body, settings)
             report_msg_id = await _report(
                 session,
                 origin=origin,
@@ -380,17 +390,21 @@ async def list_open_requests(
     project: ProjectPath,
     thread_id: ThreadIdPath,
     session: SessionDep,
+    settings: SettingsFromApp,
     status_filter: str | None = Query(default=None, alias="status"),
 ) -> OpenRequestListResponse:
-    """Every open-request marker in the thread with its derived state (read-only)."""
-    settings = get_settings()
+    """Every open-request marker in the thread with its derived state (read-only).
+
+    Uses the app's settings, the same source as approve/reject, so the card
+    and the decision routes judge expiry with one TTL.
+    """
     async with session.begin():
         await integrity_svc.fetch_thread_or_raise(session, project=project, thread_id=thread_id)
         states = await request_states(
             session,
             project=project,
             thread_id=thread_id,
-            now=datetime.now(UTC),
+            now=relay_open_api.clock(),
             ttl=timedelta(days=settings.relay_open_request_ttl_days),
         )
     views = [

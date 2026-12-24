@@ -73,7 +73,11 @@ def _request_body(req: dict[str, str]) -> str:
 
 
 async def _setup(
-    client: AsyncClient, *, origin_project: str = A, origin: str = "T-O", dest: str = B,
+    client: AsyncClient,
+    *,
+    origin_project: str = A,
+    origin: str = "T-O",
+    dest: str = B,
     thread_id: str = "T-NEW",
 ) -> tuple[str, str]:
     """Origin thread with one request; the destination project has a thread."""
@@ -177,9 +181,7 @@ async def test_same_request_number_in_two_origins_both_approve(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "principal", [RELAY, "google:a@example.com"], ids=["relay", "google"]
-)
+@pytest.mark.parametrize("principal", [RELAY, "google:a@example.com"], ids=["relay", "google"])
 async def test_non_person_principal_is_refused(
     client: AsyncClient, uds: AsyncClient, principal: str
 ) -> None:
@@ -219,27 +221,83 @@ async def test_sha_mismatch_withdrawn_terminal_missing_project(
     )
 
 
-@pytest.mark.asyncio
-async def test_expired_request(client: AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
+def _ttl_one_day():  # type: ignore[no-untyped-def]
     from spirrow_conclair.config import get_settings
+
+    return get_settings().model_copy(
+        update={"relay_principal": RELAY, "relay_open_request_ttl_days": 1}
+    )
+
+
+def _shift_clock(monkeypatch: pytest.MonkeyPatch, days: int) -> None:
+    real = relay_open_mod.datetime
+    shift = relay_open_mod.timedelta(days=days)
+    monkeypatch.setattr(relay_open_mod, "clock", lambda: real.now(relay_open_mod.UTC) + shift)
+
+
+@pytest.mark.asyncio
+async def test_expired_request_same_ttl_on_card_and_decision(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The card and the decision routes judge expiry with the app's one TTL."""
+    from spirrow_conclair.main import create_app
     from spirrow_conclair.principal_app import create_principal_app
 
     msg_id, sha = await _setup(client)
-    app = create_principal_app(
-        get_settings().model_copy(
-            update={"relay_principal": RELAY, "relay_open_request_ttl_days": 1}
-        )
-    )
-    real_dt = decide_mod.datetime
-
-    class _Later(real_dt):  # type: ignore[misc,valid-type]
-        @classmethod
-        def now(cls, tz=None):  # type: ignore[no-untyped-def,override]
-            return real_dt.now(tz) + decide_mod.timedelta(days=2)
-
-    monkeypatch.setattr(decide_mod, "datetime", _Later)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://p") as uds:
+    settings = _ttl_one_day()
+    _shift_clock(monkeypatch, 2)
+    uds_app = create_principal_app(settings)
+    tcp_app = create_app(settings)
+    async with (
+        AsyncClient(transport=ASGITransport(app=uds_app), base_url="http://p") as uds,
+        AsyncClient(transport=ASGITransport(app=tcp_app), base_url="http://t") as tcp,
+    ):
+        listed = (await tcp.get(f"/v1/projects/{A}/threads/T-O/open-requests")).json()
+        assert [r["status"] for r in listed["requests"]] == ["expired"]
         _refused(await _approve(uds, msg_id, sha), 409, "RelayRequestExpired")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+async def test_request_expiring_during_lock_wait_is_refused(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch, decision: str
+) -> None:
+    """Pending when the origin lock is taken, expired once every lock is held."""
+    from spirrow_conclair.principal_app import create_principal_app
+
+    msg_id, sha = await _setup(client)
+    real = decide_mod.take_global_lock
+
+    async def waited(session):  # type: ignore[no-untyped-def]
+        await real(session)
+        _shift_clock(monkeypatch, 2)  # the wait for the locks outlived the TTL
+
+    monkeypatch.setattr(decide_mod, "take_global_lock", waited)
+    app = create_principal_app(_ttl_one_day())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://p") as uds:
+        call = _approve if decision == "approve" else _reject
+        _refused(await call(uds, msg_id, sha), 409, "RelayRequestExpired")
+    assert not await _dest_exists(client)
+
+
+@pytest.mark.asyncio
+async def test_malformed_unicode_request_does_not_break_the_listing(
+    client: AsyncClient, uds: AsyncClient
+) -> None:
+    msg_id, sha = await _setup(client)
+    bad = (
+        "<!-- mindwire:open-request v1 -->\n```json\n"
+        '{"project":"proj-b","thread_id":"T-X","title":"t","content":"x\\ud800"}'
+        "\n```"
+    )
+    bad_id = await _post(client, A, "T-O", bad, role="proposer")
+    listed = await client.get(f"/v1/projects/{A}/threads/T-O/open-requests")
+    assert listed.status_code == 200, listed.text
+    by_id = {r["msg_id"]: r for r in listed.json()["requests"]}
+    assert by_id[msg_id]["status"] == "pending"
+    assert by_id[bad_id]["status"] == "invalid"
+    assert by_id[bad_id]["invalid"] == "malformed_unicode"
+    _refused(await _approve(uds, bad_id, "0" * 64), 422, "RelayRequestNotFound")
 
 
 @pytest.mark.asyncio

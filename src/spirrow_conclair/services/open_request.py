@@ -102,6 +102,16 @@ def parse_open_request(content: str, *, origin_project: str) -> ParseResult:
         return ParseResult(invalid="bad_keys")
     if not all(isinstance(data[k], str) for k in REQUEST_KEYS):
         return ParseResult(invalid="bad_keys")
+    for k in REQUEST_KEYS:
+        # NUL cannot be stored in a PostgreSQL text column, and a lone
+        # surrogate ("\\ud800" in the JSON) cannot be UTF-8 encoded for the
+        # digest; either makes the whole request invalid, not the listing.
+        if "\x00" in data[k]:
+            return ParseResult(invalid="nul_in_text")
+        try:
+            data[k].encode("utf-8")
+        except UnicodeEncodeError:
+            return ParseResult(invalid="malformed_unicode")
     req = OpenRequest(**{k: data[k] for k in REQUEST_KEYS})
     if not (_identifier_ok(req.project) and _identifier_ok(req.thread_id)):
         return ParseResult(invalid="identifier_not_representable")

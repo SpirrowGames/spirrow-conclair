@@ -217,7 +217,7 @@ class ChatroomReservedTagError(ChatroomUnprocessableError):
 
     The tag is set only by the server on threads the relay-open routes
     create (T-chatroom-relay-open-thread v1 §1-3, kept by v2). Raised by
-    ``services.relay_open.refuse_reserved_tags`` from the request models.
+    ``schemas.reserved_tags.refuse_reserved_tags`` from the request models.
 
     Envelope: ``error_type = "ReservedTag"``, ``details = {"tags": [...]}``.
     Pinned by ``tests/unit/test_relay_open_guards.py``.
