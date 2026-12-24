@@ -18,6 +18,8 @@ UDS_ROUTES = {
     ("POST", "/v1/projects/{project}/threads/{thread_id}/relay"),
     # spirrow-magickit/T-chatroom-relay-open-thread v2 (msg-2309), stage 1.
     ("POST", "/v1/projects/{project}/threads/{thread_id}/relay-open"),
+    ("POST", "/v1/relay-open-requests/approve"),
+    ("POST", "/v1/relay-open-requests/reject"),
     # T-conclair-session-operator-end-without-claim-token v1 §1 (msg-166).
     ("POST", "/v1/agent_sessions/{cc_session_uuid}/operator_end"),
 }
@@ -50,6 +52,11 @@ def test_tcp_app_has_no_relay_route() -> None:
 def test_tcp_app_has_no_relay_open_route() -> None:
     app = create_app(_SETTINGS)
     assert not [path for _, path in _routes(app) if path.endswith("/relay-open")]
+
+
+def test_tcp_app_has_no_relay_open_decision_routes() -> None:
+    app = create_app(_SETTINGS)
+    assert not [path for _, path in _routes(app) if "/relay-open-requests" in path]
 
 
 def test_tcp_app_has_no_operator_end_route() -> None:

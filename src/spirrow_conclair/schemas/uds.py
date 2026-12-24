@@ -153,3 +153,34 @@ class RelayOpenResponse(BaseModel):
     msg_id: str
     report_msg_id: str
     relay_origin: dict[str, Any]
+
+
+class RelayOpenDecisionRequest(BaseModel):
+    """Stage-2 approve / reject body (v1 §2 as revised by v2 Obj-1-2 / Obj-1-4).
+
+    ``authenticated_principal`` must be a ``tailnet:`` principal (the human
+    who pressed the button, as Magickit authenticated them). The origin and
+    request are named in full -- (origin_project, origin_thread,
+    request_msg_id) is the request key (v2 Obj-1-1).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    origin_project: str
+    origin_thread: str
+    request_msg_id: str
+    request_sha256: str
+    authenticated_principal: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def _principal(cls, data: Any) -> Any:
+        return _uds_before(data)
+
+
+class RelayOpenDecisionResponse(BaseModel):
+    decision: str
+    report_msg_id: str
+    project: str | None = None
+    thread_id: str | None = None
+    msg_id: str | None = None
