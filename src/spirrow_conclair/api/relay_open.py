@@ -103,7 +103,16 @@ def check_title_and_content(title: str, content: str) -> None:
 
 
 def clock() -> datetime:
-    """Server time; read only after the locks are held (module-level so tests can advance it)."""
+    """Server time, module-level so tests can advance it.
+
+    The helper itself has no locking requirement (the read-only listing calls
+    it freely). The write routes read it for their authoritative checks only
+    after every lock is held: stage 1 after the global lock (pinned by
+    ``tests/integration/test_relay_open.py::
+    test_window_crossed_during_lock_wait_admits_with_post_lock_time``), stage 2
+    likewise (``tests/integration/test_relay_open_stage2.py::
+    test_request_expiring_during_lock_wait_is_refused``).
+    """
     return datetime.now(UTC)
 
 

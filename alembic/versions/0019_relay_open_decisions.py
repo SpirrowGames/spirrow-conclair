@@ -40,13 +40,15 @@ def upgrade() -> None:
     bind = op.get_bind()
     clashing = bind.execute(
         sa.text(
-            # A thread the relay opened itself (msg-001 carries server-written
-            # relay_origin of an open kind) legitimately has the tag, e.g.
-            # after a downgrade to 0018 and a re-upgrade; only other threads clash.
+            # A thread the relay opened itself (its opening msg, the one named
+            # by created_by_msg, carries server-written relay_origin of an open
+            # kind) legitimately has the tag, e.g. after a downgrade to 0018
+            # and a re-upgrade; only other threads clash. msg-ids are allocated
+            # per project, so the opening msg is not msg-001 in general.
             "SELECT t.project, t.thread_id FROM threads t "
             "WHERE t.tags @> CAST(:tag AS jsonb) AND NOT EXISTS ("
             "SELECT 1 FROM messages m WHERE m.project = t.project "
-            "AND m.thread_id = t.thread_id AND m.msg_id = 'msg-001' "
+            "AND m.thread_id = t.thread_id AND m.msg_id = t.created_by_msg "
             "AND m.relay_origin->>'kind' IN ('open', 'approved-open')) "
             "ORDER BY t.project, t.thread_id"
         ),

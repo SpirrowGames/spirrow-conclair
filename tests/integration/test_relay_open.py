@@ -190,6 +190,53 @@ async def test_per_origin_limit(client: AsyncClient) -> None:
 
 
 @pytest.mark.asyncio
+async def test_window_crossed_during_lock_wait_admits_with_post_lock_time(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The earlier open leaves the 24h window while the global lock is taken.
+
+    Counting with a clock read before the locks would still see it and
+    refuse; the route reads the clock after the global lock, so the open is
+    admitted and stored with that post-lock time.
+    """
+    from datetime import datetime, timedelta
+
+    from spirrow_conclair.api import relay_open as relay_open_mod
+
+    app = _app(relay_open_per_origin_24h=1)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://p") as uds:
+        head = await _origin(client)
+        assert (await _open(uds, head)).status_code == 201
+        resp = await client.post(
+            f"/v1/projects/{PROJECT}/threads/T-O/messages",
+            json={
+                "type": "answer",
+                "author": "Einstein",
+                "content": "again",
+                "next_participant": "Bohr",
+            },
+        )
+        head2 = resp.json()["msg"]["msg_id"]
+
+        real_lock = relay_open_mod.take_global_lock
+        real_clock = relay_open_mod.clock
+        shift = timedelta(hours=25)
+        before = real_clock()
+
+        async def waited(session):  # type: ignore[no-untyped-def]
+            await real_lock(session)
+            # The wait for the global lock outlived the first open's window.
+            monkeypatch.setattr(relay_open_mod, "clock", lambda: real_clock() + shift)
+
+        monkeypatch.setattr(relay_open_mod, "take_global_lock", waited)
+        resp = await _open(uds, head2, thread_id="T-NEW2")
+    assert resp.status_code == 201, resp.text
+    view = (await client.get(f"/v1/projects/{PROJECT}/threads/T-NEW2")).json()
+    stamp = datetime.fromisoformat(view["messages"][0]["timestamp"])
+    assert stamp >= before + shift
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("setting", ["relay_open_per_origin_24h", "relay_open_global_24h"])
 async def test_zero_limit_stops_every_open(client: AsyncClient, setting: str) -> None:
     app = _app(**{setting: 0})

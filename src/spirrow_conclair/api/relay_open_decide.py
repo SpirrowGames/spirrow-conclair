@@ -57,9 +57,10 @@ from spirrow_conclair.exceptions import (
     ChatroomRelayUnprocessableError,
     ChatroomThreadResolvedError,
 )
-from spirrow_conclair.models import Thread
+from spirrow_conclair.models import Message, Thread
 from spirrow_conclair.schemas.uds import RelayOpenDecisionRequest, RelayOpenDecisionResponse
 from spirrow_conclair.services import integrity as integrity_svc
+from spirrow_conclair.services.open_request import parse_open_request
 from spirrow_conclair.services.open_request_state import (
     KIND_APPROVED,
     KIND_APPROVED_REPORT,
@@ -108,9 +109,11 @@ async def _locked_request(
 ) -> tuple[Thread, RequestState, datetime]:
     """Steps 1-5, inside the caller's transaction.
 
-    The first read under the origin lock only finds the destination project
-    so its lock can be taken; the authoritative state (expiry included) is
-    derived again with a clock read after every lock is held.
+    The preliminary read under the origin lock parses only the requested msg
+    to find the destination project so its lock can be taken; the
+    authoritative state (expiry included) is derived with a clock read after
+    every lock is held (pinned by ``tests/integration/test_relay_open_stage2.py::
+    test_request_expiring_during_lock_wait_is_refused``).
     """
     origin = await integrity_svc.fetch_thread_or_raise(
         session, project=body.origin_project, thread_id=body.origin_thread
@@ -136,9 +139,29 @@ async def _locked_request(
             )
         return states[0]
 
-    first = await _state(relay_open_api.clock())
-    assert first.request is not None
-    await take_project_locks(session, {body.origin_project, first.request.project})
+    # Preliminary read: only the requested msg, only to learn which
+    # destination project to lock. Its content is immutable, so the
+    # authoritative read below parses the same request.
+    content = await session.scalar(
+        select(Message.content).where(
+            Message.project == body.origin_project,
+            Message.thread_id == body.origin_thread,
+            Message.msg_id == body.request_msg_id,
+        )
+    )
+    parsed = (
+        parse_open_request(content, origin_project=body.origin_project)
+        if content is not None
+        else None
+    )
+    if parsed is None or parsed.request is None:
+        raise ChatroomRelayUnprocessableError(
+            "RelayRequestNotFound",
+            f"{body.request_msg_id} in {body.origin_project}/{body.origin_thread} "
+            "is not a valid open request",
+            details={"invalid": parsed.invalid if parsed else None},
+        )
+    await take_project_locks(session, {body.origin_project, parsed.request.project})
     await take_global_lock(session)
     now = relay_open_api.clock()
     state = await _state(now)
