@@ -68,8 +68,17 @@ FIXED_FIELDS: tuple[tuple[str, str], ...] = (
 )
 
 #: Body fields that are not part of what a key stands for.
+#:
+#: ``read_advance`` is a side effect on the author's read cursor, not part of
+#: the msg. A retry that differs only in it is still the same post: it is
+#: replayed, and a replay writes nothing, so the first accepted post's
+#: ``read_advance`` is final -- a retry cannot change it in either direction
+#: (``auto`` then ``none`` leaves the cursor advanced; ``none`` then ``auto``
+#: leaves it where it was). Pinned by ``tests/integration/
+#: test_api_read_advance.py::
+#: test_keyed_retry_with_other_read_advance_replays_and_keeps_first_effect``.
 BODY_HASH_EXCLUDE: frozenset[str] = frozenset(
-    {"idempotency_key", "idempotency_request", "timestamp"}
+    {"idempotency_key", "idempotency_request", "timestamp", "read_advance"}
 )
 
 _DISPOSITION = TypeAdapter(Disposition)

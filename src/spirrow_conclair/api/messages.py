@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Path, status
 from sqlalchemy import select
@@ -142,6 +142,7 @@ async def post_message_in_session(
     idempotency: idempotency_svc.IdempotencyClaim | None = None,
     authenticated_principal: str | None = None,
     relay_origin: dict[str, Any] | None = None,
+    read_advance: Literal["auto", "none"] = "auto",
 ) -> tuple[Message, str | None]:
     """Insert a single message + status-transition event (if any).
 
@@ -181,6 +182,11 @@ async def post_message_in_session(
     both keys (``schemas.message.refuse_principal_fields``). Contract for a
     future importer: it must write both as NULL and ship a test that checks
     it. That is a rule stated here, not something this function enforces.
+
+    ``read_advance`` (keyword-only, default ``"auto"``): ``"none"`` skips the
+    author's cursor advance below. Only the post route passes it; close and
+    relay keep the default. Pinned by ``tests/integration/
+    test_api_read_advance.py::test_post_with_none_leaves_the_author_cursor``.
     """
     references_threads = list(references_threads or [])
     related_tasks = list(related_tasks or [])
@@ -407,13 +413,16 @@ async def post_message_in_session(
     # nothing, cursor included. Unregistered authors get no cursor row.
     # Pinned by tests/integration/test_api_auto_read.py::
     # test_post_advances_the_author_in_the_same_transaction.
-    await read_cursor_svc.advance_after_post(
-        session,
-        project=project,
-        thread_id=thread.thread_id,
-        author=author,
-        msg_id=msg_id,
-    )
+    # `read_advance="none"` (post route only) leaves the cursor alone; the
+    # caller sends a ranged mark_read for what the author was actually shown.
+    if read_advance == "auto":
+        await read_cursor_svc.advance_after_post(
+            session,
+            project=project,
+            thread_id=thread.thread_id,
+            author=author,
+            msg_id=msg_id,
+        )
 
     return msg_orm, transition_to
 
@@ -480,6 +489,7 @@ async def post_message_impl(
             close_sanction=body.close_sanction,
             idempotency=claim,
             authenticated_principal=authenticated_principal,
+            read_advance=body.read_advance,
         )
 
     return PostMessageResponse(

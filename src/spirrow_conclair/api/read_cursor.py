@@ -28,7 +28,7 @@ from spirrow_conclair.schemas import (
     UnreadThreadItem,
 )
 from spirrow_conclair.services.identity import ViaHttp, is_registered, note_identity
-from spirrow_conclair.services.msg_id_allocator import format_msg_id
+from spirrow_conclair.services.msg_id_allocator import format_msg_id, parse_msg_id
 from spirrow_conclair.services.read_cursor import (
     cursor_upsert,
     mark_read_details,
@@ -122,6 +122,57 @@ async def mark_read(
                     },
                 )
 
+        # 2b. Ranged read (v0.1 B-2): `seen_from_msg_id` needs an explicit
+        # end, must be in this thread, and must not come after the end.
+        # A supplied value is a range start even when blank: blank is refused
+        # rather than read as "no range", which would take the unranged path
+        # and mark read what the range was meant to protect (PR #55 gate
+        # round 1). Pinned by tests/integration/test_api_read_advance.py::
+        # test_blank_range_start_is_refused_and_writes_nothing.
+        seen_from = body.seen_from_msg_id
+        if seen_from is not None:
+            seen_from = seen_from.strip()
+            if not seen_from:
+                raise ChatroomIntegrityError(
+                    "seen_from_msg_id, when supplied, must name a msg",
+                    details={"project": project, "thread_id": thread_id},
+                )
+            if not requested:
+                raise ChatroomIntegrityError(
+                    "seen_from_msg_id requires an explicit up_to_msg_id",
+                    details={
+                        "project": project,
+                        "thread_id": thread_id,
+                        "seen_from_msg_id": seen_from,
+                    },
+                )
+            in_thread = await session.scalar(
+                select(Message.msg_id).where(
+                    Message.project == project,
+                    Message.thread_id == thread_id,
+                    Message.msg_id == seen_from,
+                )
+            )
+            if in_thread is None:
+                raise ChatroomIntegrityError(
+                    f"msg_id '{seen_from}' is not in thread '{thread_id}'",
+                    details={
+                        "project": project,
+                        "thread_id": thread_id,
+                        "msg_id": seen_from,
+                    },
+                )
+            if parse_msg_id(seen_from) > parse_msg_id(target_msg_id):
+                raise ChatroomIntegrityError(
+                    "seen_from_msg_id must not come after up_to_msg_id",
+                    details={
+                        "project": project,
+                        "thread_id": thread_id,
+                        "seen_from_msg_id": seen_from,
+                        "up_to_msg_id": target_msg_id,
+                    },
+                )
+
         # 3. Current cursor (may be absent for never-read threads). Not
         # locked: step 5's conditional UPSERT is what keeps the cursor
         # forward-only. The value read here is the audit event's
@@ -150,6 +201,46 @@ async def mark_read(
                 updated_at=existing.updated_at,
                 advanced=False,
             )
+
+        # 4b. Ranged read: move only if the range joins the cursor, i.e. no
+        # msg of this thread lies after the cursor and before `seen_from`
+        # (v0.1 B-3). Otherwise write nothing and say so (`skipped="gap"`).
+        #
+        # The cursor read above is unlocked. The design's argument (v0.1
+        # B-4): the cursor only moves forward (step 5's upsert), so a
+        # concurrent advance shrinks the interval checked here and a range
+        # that joined still joins. Whether a msg numbered below `seen_from`
+        # could become visible only after this check was answered by reading
+        # the allocator, not by a test (read at fb5f857 on 2026-12-24):
+        # `allocate_next_msg_id` takes `pg_advisory_xact_lock(hashtext(
+        # project))`, released at commit, before choosing the next number.
+        cursor_num = parse_msg_id(current) if current is not None else None
+        if seen_from is not None:
+            # The one definition of the gap: a msg of THIS thread strictly
+            # between the cursor (0 when absent) and `seen_from`. Other
+            # threads' msgs are not counted -- msg ids are project-wide, so a
+            # jump in the numbering is not an unread msg.
+            num = msg_num_expr()
+            gap = await session.scalar(
+                select(num)
+                .where(
+                    Message.project == project,
+                    Message.thread_id == thread_id,
+                    num > (cursor_num if cursor_num is not None else 0),
+                    num < parse_msg_id(seen_from),
+                )
+                .limit(1)
+            )
+            if gap is not None:
+                return MarkReadResponse(
+                    project=project,
+                    identity_name=body.identity_name,
+                    thread_id=thread_id,
+                    last_read_msg_id=current,
+                    updated_at=existing.updated_at if existing else None,
+                    advanced=False,
+                    skipped="gap",
+                )
 
         # 5. Conditional UPSERT: the database, not the read above, is what
         # keeps the cursor forward-only (T-identity-required-and-auto-read-
