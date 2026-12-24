@@ -185,6 +185,20 @@ class Message(Base):
             unique=True,
             postgresql_where=text("relay_origin->>'kind' = 'post'"),
         ),
+        # Migration 0019. A stage-2 open request (keyed by its origin and
+        # request msg-id) is approved or rejected at most once: both
+        # decisions share this index (T-chatroom-relay-open-thread v2
+        # Obj-1-1 / Obj-1-2). Mirror of the literal SQL there.
+        Index(
+            "uq_messages_relay_open_decision",
+            text("(relay_origin->>'origin_project')"),
+            text("(relay_origin->>'origin_thread')"),
+            text("(relay_origin->>'request_msg_id')"),
+            unique=True,
+            postgresql_where=text(
+                "relay_origin->>'kind' IN ('approved-open', 'open-rejected')"
+            ),
+        ),
         Index("idx_messages_thread", "project", "thread_id"),
         # Covers the inbox's per-thread unread count (`GET /unread`): the
         # count's whole predicate -- project, thread, msg number past the

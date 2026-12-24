@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from spirrow_conclair.schemas.digest import ThreadDigestResponse
 from spirrow_conclair.schemas.principal import refuse_principal_fields
+from spirrow_conclair.schemas.reserved_tags import refuse_reserved_tags
 
 if TYPE_CHECKING:
     from spirrow_conclair.schemas.message import Message
@@ -78,6 +79,11 @@ class OpenThreadRequest(BaseModel):
     @classmethod
     def _refuse_principal_fields(cls, data: Any) -> Any:
         return refuse_principal_fields(data)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_reserved_tags(cls, data: Any) -> Any:
+        return refuse_reserved_tags(data)
 
     thread_id: str = Field(min_length=1, max_length=200)
     title: str = Field(min_length=1, max_length=500)

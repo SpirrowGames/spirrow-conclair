@@ -53,6 +53,7 @@ from spirrow_conclair.exceptions import (
 from spirrow_conclair.models import Message
 from spirrow_conclair.schemas.uds import RelayRequest, RelayResponse
 from spirrow_conclair.services import integrity as integrity_svc
+from spirrow_conclair.services import relay_policy
 from spirrow_conclair.services.identity import ViaHttp, note_identity
 from spirrow_conclair.services.thread_rollup import msg_num_expr
 
@@ -61,10 +62,8 @@ router = APIRouter(
     tags=["relay"],
 )
 
-#: Personas the relay may act for. Exact match, no normalisation
-#: (ADR-2026-05-29-11 is about partition keys; a relay persona is compared
-#: verbatim so ``bohr`` is not ``Bohr``).
-RELAY_PERSONAS: frozenset[str] = frozenset({"Bohr"})
+#: Personas the relay may act for: defined in ``services.relay_policy``.
+RELAY_PERSONAS = relay_policy.RELAY_PERSONAS
 
 IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}", re.ASCII)
 HEAD_MSG_ID_RE = re.compile(r"msg-[0-9]+", re.ASCII)

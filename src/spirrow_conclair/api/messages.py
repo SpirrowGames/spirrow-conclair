@@ -39,6 +39,7 @@ from spirrow_conclair.services.close_sanction import (
     UNSPECIFIED_SANCTION,
 )
 from spirrow_conclair.services import read_cursor as read_cursor_svc
+from spirrow_conclair.services import relay_open as relay_open_svc
 from spirrow_conclair.services.identity import ViaHttp, note_identity
 from spirrow_conclair.services.msg_id_allocator import allocate_next_msg_id, parse_msg_id
 from spirrow_conclair.services.status_transition import compute_transition
@@ -241,6 +242,13 @@ async def post_message_in_session(
     # `assert_references_threads_exist`) and this one answers a question
     # they should not even be asked when the thread is terminal.
     integrity_svc.assert_thread_writable(thread)
+    # A relay-opened thread never hands to Fermi, on any write path
+    # (T-chatroom-relay-open-thread v2 Obj-1-3). Here, after the refresh,
+    # because this is the one function every write into an existing thread
+    # goes through.
+    await relay_open_svc.assert_no_forbidden_handoff(
+        session, thread=thread, next_participant=next_participant, content=content
+    )
 
     # Pre-write asserts (each raises ChatroomIntegrityError on violation).
     await integrity_svc.assert_propose_invariant(

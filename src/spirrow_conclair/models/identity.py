@@ -30,7 +30,7 @@ class ChatroomIdentity(Base):
     __tablename__ = "chatroom_identities"
 
     #: Exact string as Magickit's registry stores it. Compared verbatim, no
-    #: normalisation (the same rule as ``api.relay.RELAY_PERSONAS``).
+    #: normalisation (the same rule as ``services.relay_policy.RELAY_PERSONAS``).
     name: Mapped[str] = mapped_column(Text, nullable=False)
 
     __table_args__ = (PrimaryKeyConstraint("name", name="chatroom_identities_pkey"),)

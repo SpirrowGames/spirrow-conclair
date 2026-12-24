@@ -57,6 +57,16 @@ class Settings(BaseSettings):
     # (``RelayPrincipalScope``), so the relay credential cannot write the
     # references that M-3 d counts as permission.
     relay_principal: str = ""
+    # --- relay open (spirrow-magickit/T-chatroom-relay-open-thread v2) ---
+    #
+    # Rolling-24h limits on stage-1 opens (kind "open"): per origin thread
+    # and across the whole server. 0 stops every stage-1 open (fail-closed,
+    # v1 §1-6 kept by v2). Stage-2 approvals are not counted: each one is a
+    # human click (v2 Obj-1-8).
+    relay_open_per_origin_24h: int = Field(default=3, ge=0)
+    relay_open_global_24h: int = Field(default=10, ge=0)
+    # A stage-2 open request expires this many days after it was posted.
+    relay_open_request_ttl_days: int = Field(default=7, ge=1)
     # Path of the UDS socket the principal app binds. Empty refuses to start.
     # Meant to live in a systemd ``RuntimeDirectory`` (mode 0750); the
     # directory's owner / group are checked at deploy time, not here.
