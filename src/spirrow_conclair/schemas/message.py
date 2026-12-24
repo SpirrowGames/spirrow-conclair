@@ -322,6 +322,19 @@ class PostMessageRequest(BaseModel):
     # arguments minus `idempotency_key`), when the body is a rewrite of it.
     # Omitted -> the body itself is the request. Ignored without a key.
     idempotency_request: dict[str, Any] | None = None
+    # Whether this post moves the author's own read cursor up to the new msg
+    # (T-conclair-read-advance-none-and-ranged-mark-read v0.1 A-1). Omitted or
+    # "auto" -> the pre-existing behaviour (D-3 of msg-061: the author has
+    # read their own msg). "none" -> the cursor is left where it is, so a
+    # caller that knows what the author was shown (Magickit's judgment page)
+    # can follow up with a ranged mark_read instead of marking read whatever
+    # arrived after the page was rendered. Not part of a key's body_hash
+    # (services.idempotency.BODY_HASH_EXCLUDE): the value the FIRST accepted
+    # post carried is final, and a replay writes nothing, so a retry cannot
+    # change it in either direction. Pinned by
+    # tests/integration/test_api_read_advance.py::
+    # test_keyed_retry_with_other_read_advance_replays_and_keeps_first_effect.
+    read_advance: Literal["auto", "none"] = "auto"
 
 
 class PostMessageResponse(BaseModel):
