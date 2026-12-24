@@ -14,9 +14,14 @@ already carries revision "0014" and 0015-0018 follow it (msg-290).
   row lock is the first line and this index is the last.
 * A pre-flight check: the ``relay-opened`` tag is reserved for threads the
   relay-open routes create, and the depth rule reads ``relay_origin`` rather
-  than the tag (v1 §1-3, kept by v2). If any thread already carries the tag,
-  the upgrade aborts so an operator looks at it instead of the tag silently
-  meaning two things.
+  than the tag (v1 §1-3, kept by v2). If a thread carries the tag but its
+  opening msg (the one named by ``threads.created_by_msg``) has no
+  server-written ``relay_origin`` of kind ``open`` / ``approved-open``, the
+  upgrade aborts so an operator looks at it instead of the tag silently
+  meaning two things. Threads the relay-open routes created are exempt, so
+  a downgrade followed by a re-upgrade passes (pinned by
+  ``tests/integration/test_migration_relay_open_decisions.py::
+  test_0019_upgrade_use_downgrade_upgrade``).
 
 Downgrade drops the index only.
 """

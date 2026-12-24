@@ -1,8 +1,9 @@
 """Migration 0019 pre-flight across upgrade -> use -> downgrade -> upgrade.
 
 Same throw-away-database approach as ``test_migration_summon``. A thread the
-relay opened itself (msg-001 carries server-written ``relay_origin`` of an
-open kind) keeps the reserved tag through a downgrade and must not block the
+relay opened itself (its opening msg, named by ``created_by_msg`` and not
+necessarily msg-001 since msg-ids are per project, carries server-written
+``relay_origin`` of an open kind) keeps the reserved tag through a downgrade and must not block the
 re-upgrade; a thread that carries the tag without that provenance still does.
 
 Sync test on purpose -- alembic's env.py calls ``asyncio.run()`` internally.
