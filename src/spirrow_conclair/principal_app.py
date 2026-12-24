@@ -56,6 +56,7 @@ from spirrow_conclair.api import messages as messages_api
 from spirrow_conclair.api import threads as threads_api
 from spirrow_conclair.api.error_handlers import register_error_handlers
 from spirrow_conclair.api.relay import router as relay_router
+from spirrow_conclair.api.relay_open import router as relay_open_router
 from spirrow_conclair.config import Settings, get_settings
 from spirrow_conclair.db import SessionDep, dispose_db, init_db
 from spirrow_conclair.exceptions import (
@@ -287,6 +288,7 @@ def create_principal_app(settings: Settings | None = None) -> FastAPI:
     register_error_handlers(app)
     app.include_router(writes)
     app.include_router(relay_router)
+    app.include_router(relay_open_router)
     app.include_router(sessions)
     return app
 

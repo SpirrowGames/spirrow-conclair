@@ -119,3 +119,37 @@ class RelayResponse(BaseModel):
     msg_id: str
     target: str
     relay_origin: dict[str, Any]
+
+
+class RelayOpenRequest(BaseModel):
+    """``POST .../threads/{origin}/relay-open`` body (stage 1).
+
+    spirrow-magickit/T-chatroom-relay-open-thread v1 §1 as kept by v2
+    (msg-2309). Same model config as ``RelayRequest``: ``extra="forbid"`` and
+    no whitespace stripping, so identifiers reach the shape check unchanged.
+    ``project`` is accepted on purpose so a cross-project open is refused
+    with ``RelayOpenCrossProject`` rather than silently ignored.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    head_msg_id: str
+    persona: str
+    project: str
+    thread_id: str
+    title: str
+    content: str = Field(min_length=1)
+    authenticated_principal: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def _principal(cls, data: Any) -> Any:
+        return _uds_before(data)
+
+
+class RelayOpenResponse(BaseModel):
+    project: str
+    thread_id: str
+    msg_id: str
+    report_msg_id: str
+    relay_origin: dict[str, Any]
