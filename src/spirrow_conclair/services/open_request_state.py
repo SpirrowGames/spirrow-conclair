@@ -16,13 +16,13 @@ from datetime import datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from spirrow_conclair.api.relay import RELAY_PERSONAS
 from spirrow_conclair.models import Message
 from spirrow_conclair.services.open_request import (
     OpenRequest,
     parse_open_request,
     withdrawn_msg_ids,
 )
+from spirrow_conclair.services.relay_policy import RELAY_PERSONAS
 from spirrow_conclair.services.thread_rollup import msg_num_expr
 
 KIND_APPROVED = "approved-open"
