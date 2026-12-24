@@ -96,6 +96,26 @@ def contiguous_read_target(
     return target
 
 
+def seen_range_joins_cursor(
+    cursor_num: int | None,
+    seen_from_num: int,
+    thread_nums: Iterable[int],
+) -> bool:
+    """Does a read that began at ``seen_from_num`` join the cursor?
+
+    True iff none of ``thread_nums`` (this thread's msg numbers) lies
+    strictly between the cursor (0 when there is none) and
+    ``seen_from_num``. A range that starts at or before the cursor
+    overlaps what is already read and joins it. Numbers of other threads'
+    msgs must not be passed in: msg ids are project-wide, so a jump in the
+    numbering is not an unread msg (T-conclair-read-advance-none-and-
+    ranged-mark-read v0.1 B-3). Pinned by ``tests/unit/test_read_cursor.py::
+    test_seen_range_joins_cursor``.
+    """
+    floor = cursor_num if cursor_num is not None else 0
+    return not any(floor < n < seen_from_num for n in thread_nums)
+
+
 def msg_id_sql(num: ColumnElement[int]) -> ColumnElement[str]:
     """SQL twin of ``format_msg_id``: ``msg-`` + at least 3 zero-padded digits.
 

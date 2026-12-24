@@ -14,6 +14,7 @@ import pytest
 from spirrow_conclair.exceptions import ChatroomIntegrityError
 from spirrow_conclair.services.read_cursor import (
     contiguous_read_target,
+    seen_range_joins_cursor,
     should_advance_cursor,
 )
 
@@ -75,3 +76,25 @@ class TestContiguousReadTarget:
 
     def test_numeric_not_lexicographic_order(self):
         assert contiguous_read_target(9, [9, 10, 100], [10, 100]) == 100
+
+
+@pytest.mark.parametrize(
+    ("cursor", "seen_from", "thread_nums", "joins"),
+    [
+        # The next msg of the thread after the cursor starts the range.
+        (3, 5, [1, 3, 5, 6], True),
+        # An unread msg of this thread lies between cursor and range.
+        (3, 6, [1, 3, 5, 6], False),
+        # No cursor: joins only when the range starts at the first msg.
+        (None, 1, [1, 2], True),
+        (None, 2, [1, 2], False),
+        # Range starts at or before the cursor (F <= C < U): overlaps the
+        # read part and joins (Einstein advisory 3).
+        (5, 3, [1, 3, 5, 6], True),
+        (5, 5, [1, 3, 5, 6], True),
+        # Numbers missing from thread_nums (other threads' msgs) are no gap.
+        (3, 9, [1, 3, 9], True),
+    ],
+)
+def test_seen_range_joins_cursor(cursor, seen_from, thread_nums, joins):
+    assert seen_range_joins_cursor(cursor, seen_from, thread_nums) is joins

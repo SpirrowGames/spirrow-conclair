@@ -35,6 +35,15 @@ class MarkReadRequest(BaseModel):
     # other side can hand-write ``up_to_msg_id=""`` for advance-to-latest
     # without serializing a JSON ``null``.
     up_to_msg_id: str | None = None
+    # Ranged read (T-conclair-read-advance-none-and-ranged-mark-read v0.1
+    # B-1): the first msg of the range the reader was shown, ``up_to_msg_id``
+    # being its last. Omitted -> the pre-existing behaviour. Supplied -> both
+    # ids must be in this thread, ``up_to_msg_id`` must be non-empty and
+    # ``seen_from <= up_to``; the cursor then moves only when the range joins
+    # it, i.e. this thread has no msg after the cursor and before
+    # ``seen_from_msg_id`` (else ``skipped="gap"``). That the range itself has
+    # no hole is the caller's to establish (Magickit, msg-3094 Obj-6-5 (2)).
+    seen_from_msg_id: str | None = None
 
 
 class MarkReadResponse(BaseModel):
@@ -45,6 +54,14 @@ class MarkReadResponse(BaseModel):
     pointed at the current cursor or earlier, the row was not touched,
     no audit event was emitted. The response always reflects the
     *current* cursor state, not the requested value.
+
+    ``skipped`` is ``"gap"`` when a ranged read (``seen_from_msg_id``) did
+    not join the cursor, so nothing was written; ``None`` otherwise, which
+    lets a caller tell "not joined" from "already read". Only that case can
+    answer with no cursor at all, so ``last_read_msg_id`` / ``updated_at``
+    are ``None`` exactly when the identity has no cursor row for the thread
+    and a ranged read was skipped. All three are additive: a request without
+    ``seen_from_msg_id`` gets the same response as before.
     """
 
     model_config = ConfigDict(from_attributes=True)
@@ -52,9 +69,10 @@ class MarkReadResponse(BaseModel):
     project: str
     identity_name: str
     thread_id: str
-    last_read_msg_id: str
-    updated_at: datetime
+    last_read_msg_id: str | None
+    updated_at: datetime | None
     advanced: bool
+    skipped: Literal["gap"] | None = None
 
 
 class UnreadThreadItem(BaseModel):
