@@ -15,6 +15,8 @@ These map onto HTTP status codes in the FastAPI exception handlers
 | ChatroomInvalidArgumentError | 422       | blank Summon field (invalid_argument) |
 | ChatroomPrincipalFieldForbiddenError | 422 | principal field on the TCP surface |
 | ChatroomPrincipalInvalidError | 422     | UDS write without a well-formed principal |
+| ChatroomForbiddenHandoffError | 422     | NEXT: Fermi in a relay-opened thread |
+| ChatroomReservedTagError     | 422       | client sent the server-only `relay-opened` tag |
 | ChatroomRelayUnprocessableError | 422   | relay request refused before any read |
 | ChatroomRelayPermissionError | 403      | relay / principal not allowed       |
 | ChatroomRelayStateError      | 409      | relay refused by origin/target state |
@@ -192,6 +194,36 @@ class ChatroomPrincipalInvalidError(ChatroomUnprocessableError):
     """
 
     error_type = "PrincipalInvalid"
+
+
+class ChatroomForbiddenHandoffError(ChatroomUnprocessableError):
+    """A write into a relay-opened thread hands to ``Fermi`` (422).
+
+    spirrow-magickit/T-chatroom-relay-open-thread v2 Obj-1-3 (msg-2309): a
+    thread whose msg-001 carries a non-NULL ``relay_origin`` must never hand
+    to Fermi, by the structured ``next_participant`` or by a body line.
+    Raised by ``services.relay_open.assert_no_forbidden_handoff``.
+
+    Envelope: ``error_type = "ForbiddenHandoff"``, ``details = {"via":
+    "next_participant" | "content"}``. Pinned by
+    ``tests/unit/test_relay_open_guards.py``.
+    """
+
+    error_type = "ForbiddenHandoff"
+
+
+class ChatroomReservedTagError(ChatroomUnprocessableError):
+    """A client-built open or post carried the ``relay-opened`` tag (422).
+
+    The tag is set only by the server on threads the relay-open routes
+    create (T-chatroom-relay-open-thread v1 §1-3, kept by v2). Raised by
+    ``services.relay_open.refuse_reserved_tags`` from the request models.
+
+    Envelope: ``error_type = "ReservedTag"``, ``details = {"tags": [...]}``.
+    Pinned by ``tests/unit/test_relay_open_guards.py``.
+    """
+
+    error_type = "ReservedTag"
 
 
 class _CodedErrorMixin:
