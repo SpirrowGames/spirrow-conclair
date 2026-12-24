@@ -6,6 +6,7 @@ spirrow-magickit/T-chatroom-relay-open-thread v1 §1 / §4 as revised by v2
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -60,10 +61,14 @@ def _body(head: str, **over: Any) -> dict[str, Any]:
     return body
 
 
-async def _open(uds: AsyncClient, head: str, *, origin: str = "T-O", **over: Any):  # type: ignore[no-untyped-def]
-    project = over.get("project", PROJECT)
+async def _open(  # type: ignore[no-untyped-def]
+    uds: AsyncClient, head: str, *, origin: str = "T-O", path_project: str = PROJECT, **over: Any
+):
+    # Serialised by hand with ASCII escapes so a lone surrogate can be sent.
     return await uds.post(
-        f"/v1/projects/{project}/threads/{origin}/relay-open", json=_body(head, **over)
+        f"/v1/projects/{path_project}/threads/{origin}/relay-open",
+        content=json.dumps(_body(head, **over)),
+        headers={"content-type": "application/json"},
     )
 
 
@@ -224,7 +229,7 @@ async def test_two_opens_at_the_global_limit_only_one_passes(
         h2 = await _origin(client, "T-O2", project=other)
         r1, r2 = await asyncio.gather(
             _open(uds, h1, origin="T-O1", thread_id="T-N1"),
-            _open(uds, h2, origin="T-O2", thread_id="T-N2", project=other),
+            _open(uds, h2, origin="T-O2", thread_id="T-N2", project=other, path_project=other),
         )
     codes = sorted([r1.status_code, r2.status_code])
     assert codes == [201, 409], (r1.text, r2.text)
