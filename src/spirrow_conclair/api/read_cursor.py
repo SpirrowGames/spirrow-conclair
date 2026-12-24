@@ -33,7 +33,6 @@ from spirrow_conclair.services.read_cursor import (
     cursor_upsert,
     mark_read_details,
     read_all,
-    seen_range_joins_cursor,
     should_advance_cursor,
 )
 from spirrow_conclair.services.thread_rollup import msg_num_expr
@@ -125,8 +124,19 @@ async def mark_read(
 
         # 2b. Ranged read (v0.1 B-2): `seen_from_msg_id` needs an explicit
         # end, must be in this thread, and must not come after the end.
-        seen_from = (body.seen_from_msg_id or "").strip() or None
+        # A supplied value is a range start even when blank: blank is refused
+        # rather than read as "no range", which would take the unranged path
+        # and mark read what the range was meant to protect (PR #55 gate
+        # round 1). Pinned by tests/integration/test_api_read_advance.py::
+        # test_blank_range_start_is_refused_and_writes_nothing.
+        seen_from = body.seen_from_msg_id
         if seen_from is not None:
+            seen_from = seen_from.strip()
+            if not seen_from:
+                raise ChatroomIntegrityError(
+                    "seen_from_msg_id, when supplied, must name a msg",
+                    details={"project": project, "thread_id": thread_id},
+                )
             if not requested:
                 raise ChatroomIntegrityError(
                     "seen_from_msg_id requires an explicit up_to_msg_id",
@@ -206,26 +216,22 @@ async def mark_read(
         # project))`, released at commit, before choosing the next number.
         cursor_num = parse_msg_id(current) if current is not None else None
         if seen_from is not None:
-            floor = cursor_num if cursor_num is not None else 0
-            seen_from_num = parse_msg_id(seen_from)
+            # The one definition of the gap: a msg of THIS thread strictly
+            # between the cursor (0 when absent) and `seen_from`. Other
+            # threads' msgs are not counted -- msg ids are project-wide, so a
+            # jump in the numbering is not an unread msg.
             num = msg_num_expr()
-            between = (
-                await session.scalars(
-                    select(num)
-                    .where(
-                        Message.project == project,
-                        Message.thread_id == thread_id,
-                        num > floor,
-                        num < seen_from_num,
-                    )
-                    .limit(1)
+            gap = await session.scalar(
+                select(num)
+                .where(
+                    Message.project == project,
+                    Message.thread_id == thread_id,
+                    num > (cursor_num if cursor_num is not None else 0),
+                    num < parse_msg_id(seen_from),
                 )
-            ).all()
-            if not seen_range_joins_cursor(
-                cursor_num,
-                seen_from_num,
-                between,
-            ):
+                .limit(1)
+            )
+            if gap is not None:
                 return MarkReadResponse(
                     project=project,
                     identity_name=body.identity_name,

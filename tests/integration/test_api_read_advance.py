@@ -257,6 +257,31 @@ async def test_range_requests_that_are_refused(client: AsyncClient) -> None:
         assert body["error_type"] == "ChatroomIntegrityError", (case, body)
 
 
+async def test_blank_range_start_is_refused_and_writes_nothing(
+    client: AsyncClient, session_factory: SF
+) -> None:
+    """PR #55 gate round 1: a blank start must not fall back to the unranged
+    path (which would mark read the unread msg-002)."""
+    await _open(client)  # msg-001
+    await _read(client, up_to_msg_id="msg-001")
+    await _post(client)  # msg-002, unread
+    await _post(client)  # msg-003
+    events_before = await _mark_read_events(session_factory)
+
+    cases: list[dict[str, Any]] = [
+        {"seen_from_msg_id": ""},
+        {"seen_from_msg_id": "   "},
+        {"seen_from_msg_id": "", "up_to_msg_id": "msg-003"},
+        {"seen_from_msg_id": "   ", "up_to_msg_id": "msg-003"},
+    ]
+    for case in cases:
+        code, body = await _read(client, **case)
+        assert code == 409, (case, body)
+        assert body["error_type"] == "ChatroomIntegrityError", (case, body)
+    assert await _cursor(session_factory) == "msg-001"
+    assert await _mark_read_events(session_factory) == events_before
+
+
 # --- A + B: the judgment-page sequence -----------------------------------
 
 
