@@ -186,3 +186,23 @@ async def test_zero_limit_stops_every_open(client: AsyncClient, setting: str) ->
         _refused(await _open(uds, head), 409, "RelayOpenRateLimited")
     view = await client.get(f"/v1/projects/{PROJECT}/threads/T-NEW")
     assert view.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_two_opens_at_the_global_limit_only_one_passes(client: AsyncClient) -> None:
+    """v1 §4: the global lock serialises the count, so the edge admits one."""
+    import asyncio
+
+    app = _app(relay_open_global_24h=1)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://p") as uds:
+        h1 = await _origin(client, "T-O1")
+        h2 = await _origin(client, "T-O2")
+        r1, r2 = await asyncio.gather(
+            _open(uds, h1, origin="T-O1", thread_id="T-N1"),
+            _open(uds, h2, origin="T-O2", thread_id="T-N2"),
+        )
+    codes = sorted([r1.status_code, r2.status_code])
+    assert codes == [201, 409], (r1.text, r2.text)
+    loser = r1 if r1.status_code == 409 else r2
+    assert loser.json()["error_type"] == "RelayOpenRateLimited"
+    assert loser.json()["details"]["scope"] == "global"
