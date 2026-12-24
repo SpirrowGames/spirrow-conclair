@@ -193,6 +193,82 @@ async def check_limits(
             )
 
 
+async def insert_relay_opened_thread(
+    session: AsyncSession,
+    *,
+    project: str,
+    thread_id: str,
+    title: str,
+    persona: str,
+    now: datetime,
+    content: str,
+    references_threads: list[str],
+    authenticated_principal: str,
+    relay_origin: dict[str, Any],
+) -> str:
+    """Write a relay-opened thread, its msg-001, the open event and the cursor.
+
+    Shared by stage 1 and stage 2 so the opening-message invariants live in
+    one place; authorisation and locking stay with each route. Returns the
+    new msg-id.
+    """
+    msg_id = await allocate_next_msg_id(session, project)
+    session.add(
+        Thread(
+            project=project,
+            thread_id=thread_id,
+            title=title,
+            owner=persona,
+            status="active",
+            created_at=now,
+            created_by_msg=msg_id,
+            resolved_by_msg=None,
+            affects_threads=[],
+            tags=[RELAY_OPENED_TAG],
+            last_msg_num=parse_msg_id(msg_id),
+        )
+    )
+    await session.flush()
+    session.add(
+        Message(
+            project=project,
+            msg_id=msg_id,
+            thread_id=thread_id,
+            author=persona,
+            timestamp=now,
+            commit_ref=None,
+            type="propose",
+            content=content,
+            reply_to=None,
+            references_threads=references_threads,
+            related_tasks=[],
+            closes_thread=None,
+            tags=[RELAY_OPENED_TAG],
+            embodiment=None,
+            role="proposer",
+            next_participant=None,
+            authenticated_principal=authenticated_principal,
+            relay_origin=relay_origin,
+        )
+    )
+    session.add(
+        ChatroomEvent(
+            project=project,
+            timestamp=now,
+            actor=persona,
+            action="open_thread",
+            thread_id=thread_id,
+            msg_id=msg_id,
+            details={"relay_origin": relay_origin},
+        )
+    )
+    await session.flush()
+    await read_cursor_svc.advance_after_post(
+        session, project=project, thread_id=thread_id, author=persona, msg_id=msg_id
+    )
+    return msg_id
+
+
 @router.post(
     "",
     status_code=status.HTTP_201_CREATED,
@@ -329,62 +405,17 @@ async def relay_open(
             global_limit=settings.relay_open_global_24h,
         )
 
-        msg_id = await allocate_next_msg_id(session, project)
-        thread_orm = Thread(
-            project=project,
-            thread_id=body.thread_id,
-            title=body.title,
-            owner=body.persona,
-            status="active",
-            created_at=now,
-            created_by_msg=msg_id,
-            resolved_by_msg=None,
-            affects_threads=[],
-            tags=[RELAY_OPENED_TAG],
-            last_msg_num=parse_msg_id(msg_id),
-        )
-        session.add(thread_orm)
-        await session.flush()
-        session.add(
-            Message(
-                project=project,
-                msg_id=msg_id,
-                thread_id=body.thread_id,
-                author=body.persona,
-                timestamp=now,
-                commit_ref=None,
-                type="propose",
-                content=f"{header}\n{body.content}",
-                reply_to=None,
-                references_threads=[origin_id],
-                related_tasks=[],
-                closes_thread=None,
-                tags=[RELAY_OPENED_TAG],
-                embodiment=None,
-                role="proposer",
-                next_participant=None,
-                authenticated_principal=body.authenticated_principal,
-                relay_origin=relay_origin,
-            )
-        )
-        session.add(
-            ChatroomEvent(
-                project=project,
-                timestamp=now,
-                actor=body.persona,
-                action="open_thread",
-                thread_id=body.thread_id,
-                msg_id=msg_id,
-                details={"relay_origin": relay_origin},
-            )
-        )
-        await session.flush()
-        await read_cursor_svc.advance_after_post(
+        msg_id = await insert_relay_opened_thread(
             session,
             project=project,
             thread_id=body.thread_id,
-            author=body.persona,
-            msg_id=msg_id,
+            title=body.title,
+            persona=body.persona,
+            now=now,
+            content=f"{header}\n{body.content}",
+            references_threads=[origin_id],
+            authenticated_principal=body.authenticated_principal,
+            relay_origin=relay_origin,
         )
 
         report, _ = await messages_api.post_message_in_session(

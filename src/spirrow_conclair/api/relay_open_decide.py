@@ -57,12 +57,9 @@ from spirrow_conclair.exceptions import (
     ChatroomRelayUnprocessableError,
     ChatroomThreadResolvedError,
 )
-from spirrow_conclair.models import ChatroomEvent, Message, Thread
-from spirrow_conclair.schemas.reserved_tags import RELAY_OPENED_TAG
+from spirrow_conclair.models import Thread
 from spirrow_conclair.schemas.uds import RelayOpenDecisionRequest, RelayOpenDecisionResponse
 from spirrow_conclair.services import integrity as integrity_svc
-from spirrow_conclair.services import read_cursor as read_cursor_svc
-from spirrow_conclair.services.msg_id_allocator import allocate_next_msg_id, parse_msg_id
 from spirrow_conclair.services.open_request_state import (
     KIND_APPROVED,
     KIND_APPROVED_REPORT,
@@ -258,64 +255,18 @@ async def approve(
                 "thread_id": req.thread_id,
                 "persona": state.author,
             }
-            msg_id = await allocate_next_msg_id(session, req.project)
-            session.add(
-                Thread(
-                    project=req.project,
-                    thread_id=req.thread_id,
-                    title=req.title,
-                    owner=state.author,
-                    status="active",
-                    created_at=now,
-                    created_by_msg=msg_id,
-                    resolved_by_msg=None,
-                    affects_threads=[],
-                    tags=[RELAY_OPENED_TAG],
-                    last_msg_num=parse_msg_id(msg_id),
-                )
-            )
-            await session.flush()
-            session.add(
-                Message(
-                    project=req.project,
-                    msg_id=msg_id,
-                    thread_id=req.thread_id,
-                    author=state.author,
-                    timestamp=now,
-                    commit_ref=None,
-                    type="propose",
-                    # Byte-exact after the header (v1 §2).
-                    content=f"{header}\n{req.content}",
-                    reply_to=None,
-                    references_threads=[],
-                    related_tasks=[],
-                    closes_thread=None,
-                    tags=[RELAY_OPENED_TAG],
-                    embodiment=None,
-                    role="proposer",
-                    next_participant=None,
-                    authenticated_principal=body.authenticated_principal,
-                    relay_origin=relay_origin,
-                )
-            )
-            session.add(
-                ChatroomEvent(
-                    project=req.project,
-                    timestamp=now,
-                    actor=state.author,
-                    action="open_thread",
-                    thread_id=req.thread_id,
-                    msg_id=msg_id,
-                    details={"relay_origin": relay_origin},
-                )
-            )
-            await session.flush()
-            await read_cursor_svc.advance_after_post(
+            msg_id = await relay_open_api.insert_relay_opened_thread(
                 session,
                 project=req.project,
                 thread_id=req.thread_id,
-                author=state.author,
-                msg_id=msg_id,
+                title=req.title,
+                persona=state.author,
+                now=now,
+                # Byte-exact after the header (v1 §2).
+                content=f"{header}\n{req.content}",
+                references_threads=[],
+                authenticated_principal=body.authenticated_principal,
+                relay_origin=relay_origin,
             )
             report_msg_id = await _report(
                 session,
