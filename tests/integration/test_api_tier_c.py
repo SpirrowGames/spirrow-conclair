@@ -8,8 +8,8 @@ migration 0020 Conclair dropped ``tier_c`` silently (no field on
   thread in summary mode (the decide msg of a resolved thread) return the
   value exactly as sent. Conclair has no other message read route.
 * T2 absent: no ``tier_c`` -> null in the response and SQL NULL in the row.
-* T3 load: four 1 MiB values (UTF-8 bytes) next to a 1 MiB body are not
-  refused for size and survive the round trip. This is NOT the A7 boundary
+* T3 load: three 1 MiB ``tier_c`` strings (UTF-8 bytes) next to a 1 MiB
+  body are not refused for size and survive the round trip. This is NOT the A7 boundary
   check: the limits and their unit are Magickit's, and that check lives on
   spirrow-magickit/T-chatroom-post-tier-c-field (v2 Obj-1-1 = cut).
 * T4 floor: a non-object is 422 and writes nothing; the DB CHECK refuses it
@@ -223,5 +223,38 @@ async def test_same_key_different_tier_c_is_409_and_writes_nothing(
     assert r.status_code == 201, r.text
     before = len(await _messages(client))
     r = await _post(client, type="report", idempotency_key="k1", **second)
+    assert r.status_code == 409, r.text
+    assert len(await _messages(client)) == before
+
+
+# --- keys are opaque too (PR #56 gate round 1, Obj-1) -------------------------
+
+#: Distinct JSON keys that differ only in surrounding whitespace.
+WS_KEYS: dict[str, Any] = {"ask": "first", " ask ": "second", "n": {" k ": 1, "k": 2}}
+
+
+async def test_whitespace_distinct_keys_survive_post_and_get(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    await _open(client)
+    r = await _post(client, type="report", tier_c=WS_KEYS)
+    assert r.status_code == 201, r.text
+    assert _canon(r.json()["msg"]["tier_c"]) == _canon(WS_KEYS)
+    assert _canon((await _messages(client))[-1]["tier_c"]) == _canon(WS_KEYS)
+    # `::text` + json.loads: a raw text() query has no JSONB result type, so
+    # the driver's decoding of the column is not something to rely on here.
+    stored = await db_session.scalar(
+        text("SELECT tier_c::text FROM messages WHERE msg_id = :m"),
+        {"m": r.json()["msg"]["msg_id"]},
+    )
+    assert _canon(json.loads(stored)) == _canon(WS_KEYS)
+
+
+async def test_same_key_whitespace_distinct_tier_c_key_is_409(client: AsyncClient) -> None:
+    await _open(client)
+    r = await _post(client, type="report", idempotency_key="k1", tier_c={"ask": "x"})
+    assert r.status_code == 201, r.text
+    before = len(await _messages(client))
+    r = await _post(client, type="report", idempotency_key="k1", tier_c={" ask ": "x"})
     assert r.status_code == 409, r.text
     assert len(await _messages(client)) == before

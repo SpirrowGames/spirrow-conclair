@@ -99,3 +99,37 @@ def test_orm_column_stores_python_none_as_sql_null() -> None:
     column_type = MessageORM.__table__.c.tier_c.type
     assert isinstance(column_type, JSONB)
     assert column_type.none_as_null is True
+
+
+#: Two distinct JSON keys that differ only in surrounding whitespace, at the
+#: top level and nested (PR #56 gate round 1, Obj-1).
+WS_KEYS: dict[str, Any] = {"ask": "first", " ask ": "second", "n": {" k ": 1, "k": 2}}
+
+
+def test_whitespace_distinct_keys_are_kept() -> None:
+    body = PostMessageRequest.model_validate(_body(tier_c=WS_KEYS))
+    assert _canon(body.tier_c) == _canon(WS_KEYS)
+    msg = Message.model_validate(
+        {
+            "project": "p",
+            "msg_id": "msg-1",
+            "thread_id": "T-1",
+            "author": "a",
+            "timestamp": "2026-12-25T00:00:00Z",
+            "type": "report",
+            "content": "c",
+            "tier_c": WS_KEYS,
+        }
+    )
+    assert _canon(msg.tier_c) == _canon(WS_KEYS)
+
+
+def test_body_hash_tells_whitespace_distinct_keys_apart() -> None:
+    def body_hash(value: dict[str, Any]) -> str:
+        claim = build_claim(
+            PostMessageRequest.model_validate(_body(idempotency_key="k", tier_c=value))
+        )
+        assert claim is not None
+        return claim.body_hash
+
+    assert body_hash({"ask": "x"}) != body_hash({" ask ": "x"})
