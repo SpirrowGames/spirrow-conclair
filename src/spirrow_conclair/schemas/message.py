@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from spirrow_conclair.schemas.close_sanction_vocab import CloseSanctionKind
 from spirrow_conclair.schemas.disposition_vocab import (
@@ -19,6 +19,14 @@ from spirrow_conclair.schemas.thread import Thread
 MessageType = Literal[
     "propose", "question", "answer", "decide", "report", "handoff", "ack"
 ]
+
+#: A JSON object Conclair stores and returns without looking inside
+#: (``tier_c``). The key type turns ``str_strip_whitespace`` off explicitly:
+#: both models that carry this type set it, and pydantic applies it to
+#: ``dict`` keys, so ``{"ask": 1, " ask ": 2}`` would collapse to one entry.
+#: ``Any`` already keeps the values (and nested objects) untouched. Pinned by
+#: ``tests/unit/test_tier_c.py::test_value_is_kept_verbatim[ws-distinct-keys]``.
+OpaqueObject = dict[Annotated[str, StringConstraints(strip_whitespace=False)], Any]
 
 
 class CloseSanction(BaseModel):
@@ -261,6 +269,10 @@ class Message(BaseModel):
     authenticated_principal: str | None = None
     # Server-built provenance of a relayed msg; NULL otherwise.
     relay_origin: dict[str, Any] | None = None
+    # The post's structured Tier-C declaration, exactly as stored; null when
+    # the caller sent none (every msg before migration 0020, and every msg
+    # written by open / close / relay). Additive response field.
+    tier_c: OpaqueObject | None = None
 
 
 class PostMessageRequest(BaseModel):
@@ -304,6 +316,16 @@ class PostMessageRequest(BaseModel):
     # thread may carry only `{kind: done}` -- see
     # services.integrity.assert_disposition_close_rule.
     disposition: Disposition | None = None
+    # The structured Tier-C declaration (spirrow-mindwire
+    # T-tierc-declaration-structured-field v6: ``{v, labels, ask,
+    # security_basis}``). Optional: omitted -> NULL, the pre-0020 behaviour.
+    # Conclair checks only that it is a JSON object; everything inside it is
+    # Magickit's to validate (D-3), so it is passed to the row as received
+    # (no model, no ``str_strip_whitespace`` on nested strings). Pinned by
+    # ``tests/unit/test_tier_c.py::test_value_is_kept_verbatim`` and
+    # ``::test_non_object_is_refused``. Part of a key's ``body_hash``: see
+    # ``tests/unit/test_tier_c.py::test_body_hash_covers_tier_c``.
+    tier_c: OpaqueObject | None = None
     # ADR-2026-06-04-19 D-5: when true, skip the owner==author check for a
     # closes_thread decide so a Tier-C human can force-close a non-owned
     # thread. Conclair only honors the flag (no identity logic) — Magickit is

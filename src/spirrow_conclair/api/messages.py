@@ -136,6 +136,7 @@ async def post_message_in_session(
     role: str | None = None,
     next_participant: str | None = None,
     disposition: dict[str, Any] | None = None,
+    tier_c: dict[str, Any] | None = None,
     owner_override: bool = False,
     owner_override_reason: str | None = None,
     close_sanction: CloseSanction | None = None,
@@ -322,6 +323,7 @@ async def post_message_in_session(
         role=role,
         next_participant=next_participant,
         disposition=disposition,
+        tier_c=tier_c,
         authenticated_principal=authenticated_principal,
         relay_origin=relay_origin,
     )
@@ -484,6 +486,8 @@ async def post_message_impl(
                 if body.disposition is not None
                 else None
             ),
+            # Verbatim: no model, no re-dump (Magickit validates it, D-3).
+            tier_c=body.tier_c,
             owner_override=body.owner_override,
             owner_override_reason=body.owner_override_reason,
             close_sanction=body.close_sanction,

@@ -100,6 +100,15 @@ class Message(Base):
     relay_origin: Mapped[dict[str, Any] | None] = mapped_column(
         JSONB(none_as_null=True), nullable=True
     )
+    # The post's structured Tier-C declaration (``{v, labels, ask,
+    # security_basis}``, spirrow-mindwire T-tierc-declaration-structured-field
+    # v6). Stored verbatim and returned verbatim: what the value may contain
+    # is Magickit's check (D-3); the only rule here is the object-shape CHECK
+    # below. NULL when the caller sent none, which includes every row before
+    # migration 0020. ``none_as_null`` for the same reason as ``disposition``.
+    tier_c: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
 
     __table_args__ = (
         PrimaryKeyConstraint("project", "msg_id", name="messages_pkey"),
@@ -162,6 +171,12 @@ class Message(Base):
             "closes_thread IS NULL OR disposition IS NULL "
             "OR COALESCE(disposition->>'kind', '') = 'done'",
             name="messages_disposition_close_check",
+        ),
+        # Migration 0020. Shape floor for ``tier_c``: an object or nothing.
+        # Mirror of the literal SQL there.
+        CheckConstraint(
+            "tier_c IS NULL OR jsonb_typeof(tier_c) = 'object'",
+            name="messages_tier_c_shape_check",
         ),
         # Migration 0013. A relay row names its principal, and its
         # provenance is an object. Mirrors of the literal SQL there.
