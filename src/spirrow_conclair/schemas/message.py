@@ -25,7 +25,7 @@ MessageType = Literal[
 #: both models that carry this type set it, and pydantic applies it to
 #: ``dict`` keys, so ``{"ask": 1, " ask ": 2}`` would collapse to one entry.
 #: ``Any`` already keeps the values (and nested objects) untouched. Pinned by
-#: ``tests/unit/test_tier_c.py::test_whitespace_distinct_keys_are_kept``.
+#: ``tests/unit/test_tier_c.py::test_value_is_kept_verbatim[ws-distinct-keys]``.
 OpaqueObject = dict[Annotated[str, StringConstraints(strip_whitespace=False)], Any]
 
 

@@ -32,6 +32,11 @@ TIER_C: dict[str, Any] = {
 }
 
 
+#: Two distinct JSON keys that differ only in surrounding whitespace, at the
+#: top level and nested (PR #56 gate round 1, Obj-1).
+WS_KEYS: dict[str, Any] = {"ask": "first", " ask ": "second", "n": {" k ": 1, "k": 2}}
+
+
 def _canon(value: Any) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False)
 
@@ -52,8 +57,9 @@ def test_omitted_is_none() -> None:
         {**TIER_C, "v": 1.0},
         {"v": 2, "unknown": {"nested": [None, False, 0]}},
         {},
+        WS_KEYS,
     ],
-    ids=["full", "v-true", "v-float", "unknown-keys", "empty"],
+    ids=["full", "v-true", "v-float", "unknown-keys", "empty", "ws-distinct-keys"],
 )
 def test_value_is_kept_verbatim(value: dict[str, Any]) -> None:
     body = PostMessageRequest.model_validate(_body(tier_c=value))
@@ -99,29 +105,6 @@ def test_orm_column_stores_python_none_as_sql_null() -> None:
     column_type = MessageORM.__table__.c.tier_c.type
     assert isinstance(column_type, JSONB)
     assert column_type.none_as_null is True
-
-
-#: Two distinct JSON keys that differ only in surrounding whitespace, at the
-#: top level and nested (PR #56 gate round 1, Obj-1).
-WS_KEYS: dict[str, Any] = {"ask": "first", " ask ": "second", "n": {" k ": 1, "k": 2}}
-
-
-def test_whitespace_distinct_keys_are_kept() -> None:
-    body = PostMessageRequest.model_validate(_body(tier_c=WS_KEYS))
-    assert _canon(body.tier_c) == _canon(WS_KEYS)
-    msg = Message.model_validate(
-        {
-            "project": "p",
-            "msg_id": "msg-1",
-            "thread_id": "T-1",
-            "author": "a",
-            "timestamp": "2026-12-25T00:00:00Z",
-            "type": "report",
-            "content": "c",
-            "tier_c": WS_KEYS,
-        }
-    )
-    assert _canon(msg.tier_c) == _canon(WS_KEYS)
 
 
 def test_body_hash_tells_whitespace_distinct_keys_apart() -> None:
