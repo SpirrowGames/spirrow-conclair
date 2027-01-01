@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Response
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -847,9 +847,9 @@ async def _uds_post_in(uds: AsyncClient, project: str, thread_id: str, *, refs: 
     return resp.json()["msg"]["msg_id"]
 
 
-async def _relay_in(  # type: ignore[no-untyped-def]
+async def _relay_in(
     uds: AsyncClient, project: str, origin: str, head: str, target: str
-):
+) -> Response:
     return await uds.post(
         f"/v1/projects/{project}/threads/{origin}/relay",
         json=_relay_body(head, target=target),
@@ -873,9 +873,13 @@ async def test_cross_project_opposite_direction_relays_do_not_deadlock(
     and fetched their rows, so neither has locked anything when the other
     starts locking. What the test shows: both relays return 201 within the
     timeout, and none fails with a server error (a Postgres deadlock, 40P01,
-    surfaces as 500). It does not by itself show which lock order the route
-    used; the ``(T-X, T-X)`` case shows only that both directions complete
-    when the two threads share an id.
+    surfaces as 500). The barrier cannot force the two acquisitions to
+    interleave (one request may take both locks before the other takes its
+    first), so the lock order is pinned separately: the wrapper records the
+    ``(project, thread_id)`` each session asks ``lock_thread`` for, and every
+    session's sequence (first occurrences) must be ascending. The
+    ``(T-X, T-X)`` case shows that both directions complete, and lock in
+    ascending order, when the two threads share an id.
     """
     await _open(client, thread_a)
     await _open_in(client, OTHER, thread_b)
@@ -884,12 +888,15 @@ async def test_cross_project_opposite_direction_relays_do_not_deadlock(
 
     real = messages_mod.lock_thread
     barrier = asyncio.Barrier(2)
-    seen: set[int] = set()
+    seen: dict[int, list[tuple[str, str]]] = {}
 
     async def wrapped(session, thread):  # type: ignore[no-untyped-def]
         if id(session) not in seen:
-            seen.add(id(session))
+            seen[id(session)] = []
             await asyncio.wait_for(barrier.wait(), 10)
+        key = (thread.project, thread.thread_id)
+        if key not in seen[id(session)]:
+            seen[id(session)].append(key)
         return await real(session, thread)
 
     monkeypatch.setattr(messages_mod, "lock_thread", wrapped)
@@ -903,3 +910,6 @@ async def test_cross_project_opposite_direction_relays_do_not_deadlock(
     )
     assert [r.status_code for r in results] == [201, 201], [r.text for r in results]
     assert len(seen) == 2  # both requests reached the barrier in their own session
+    expected = sorted([(PROJECT, thread_a), (OTHER, thread_b)])
+    for order in seen.values():
+        assert order == expected, seen
