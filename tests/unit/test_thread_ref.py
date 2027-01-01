@@ -27,6 +27,12 @@ def test_malformed_project_part(ref: str) -> None:
     assert parse_thread_ref(ref, default_project="A") is None
 
 
+@pytest.mark.parametrize("ref", ["", "B/"])
+def test_empty_thread_part(ref: str) -> None:
+    """Bare or qualified, an empty thread part is malformed (PR #57 gate round 3)."""
+    assert parse_thread_ref(ref, default_project="A") is None
+
+
 def test_split_target() -> None:
     assert split_target("T", origin_project="A") == ("A", "T")
     assert split_target("B/T", origin_project="A") == ("B", "T")

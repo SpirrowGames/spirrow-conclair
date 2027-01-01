@@ -682,13 +682,15 @@ def parse_thread_ref(ref: str, *, default_project: str) -> tuple[str, str] | Non
     """X-1: ``T`` -> ``(default_project, T)``; ``P/T`` -> ``(P, T)``.
 
     Splits at the first ``/``. Returns None when the project part does not
-    fullmatch :data:`PROJECT_REF_RE` or the thread part is empty. Thread ids
+    fullmatch :data:`PROJECT_REF_RE` or the thread part is empty -- for a
+    bare reference too, so ``""`` is malformed exactly like ``"P/"``
+    (``tests/unit/test_thread_ref.py::test_empty_thread_part``). Thread ids
     cannot contain ``/`` (X-2, migration 0021), so a remainder that still
     has one names no thread and is reported as missing by the caller.
     Pinned by ``tests/unit/test_thread_ref.py``.
     """
     if "/" not in ref:
-        return (default_project, ref)
+        return (default_project, ref) if ref else None
     ref_project, thread_id = split_thread_ref(ref, default_project=default_project)
     if PROJECT_REF_RE.fullmatch(ref_project) is None or not thread_id:
         return None
