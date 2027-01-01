@@ -150,7 +150,9 @@ async def test_relay_origin_requires_principal(
     with pytest.raises(IntegrityError, match="messages_relay_origin_principal_check"):
         async with db_session.begin():
             await _insert_msg(
-                db_session, "msg-900", "T-DB", principal=None, relay_origin='{"kind": "post"}'
+                # Since 0021 only kind 'post' may omit the principal (ruling
+                # msg-365); every other kind still needs one.
+                db_session, "msg-900", "T-DB", principal=None, relay_origin='{"kind": "open"}'
             )
 
 
@@ -159,7 +161,8 @@ async def test_relay_post_unique_per_origin_head_target(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
     await _open(client, "T-DB")
-    origin = '{"kind": "post", "thread_id": "T-O", "head_msg_id": "msg-1"}'
+    # 0021: the key includes the origin project (relay_origin->>'project').
+    origin = '{"kind": "post", "project": "p", "thread_id": "T-O", "head_msg_id": "msg-1"}'
     async with db_session.begin():
         await _insert_msg(db_session, "msg-901", "T-DB", principal="tailnet:r", relay_origin=origin)
     with pytest.raises(IntegrityError, match="uq_messages_relay_post"):
