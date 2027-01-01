@@ -30,13 +30,14 @@ Invariants enforced (per design v2 §9):
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import BigInteger, cast, func, select
+from sqlalchemy import BigInteger, cast, func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from spirrow_conclair.exceptions import (
@@ -636,24 +637,56 @@ async def assert_close_sanction_evidence(
         )
 
 
+#: X-1: the project part of a ``<project>/<thread-id>`` reference.
+PROJECT_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}", re.ASCII)
+
+
+def parse_thread_ref(ref: str, *, default_project: str) -> tuple[str, str] | None:
+    """X-1: ``T`` -> ``(default_project, T)``; ``P/T`` -> ``(P, T)``.
+
+    Splits at the first ``/``. Returns None when the project part does not
+    fullmatch :data:`PROJECT_REF_RE` or the thread part is empty. Thread ids
+    cannot contain ``/`` (X-2, migration 0021), so a remainder that still
+    has one names no thread and is reported as missing by the caller.
+    Pinned by ``tests/unit/test_thread_ref.py``.
+    """
+    if "/" not in ref:
+        return (default_project, ref)
+    ref_project, thread_id = ref.split("/", 1)
+    if PROJECT_REF_RE.fullmatch(ref_project) is None or not thread_id:
+        return None
+    return (ref_project, thread_id)
+
+
 async def assert_references_threads_exist(
     session: AsyncSession,
     *,
     project: str,
     references_threads: list[str],
 ) -> None:
-    """Invariant 5: every references_threads entry must exist in the same project."""
+    """Invariant 5: every references_threads entry must name an existing thread.
+
+    An entry is ``<thread-id>`` (same project) or ``<project>/<thread-id>``
+    (X-1); both the project and the thread must exist, compared as the pair.
+    """
     if not references_threads:
         return
 
+    parsed = {ref: parse_thread_ref(ref, default_project=project) for ref in references_threads}
+    malformed = [ref for ref, pair in parsed.items() if pair is None]
+    if malformed:
+        raise ChatroomIntegrityError(
+            f"references_threads contains malformed reference(s): {malformed}",
+            details={"malformed": malformed, "project": project},
+        )
+    pairs = {pair for pair in parsed.values() if pair is not None}
     result = await session.execute(
-        select(Thread.thread_id).where(
-            Thread.project == project,
-            Thread.thread_id.in_(references_threads),
+        select(Thread.project, Thread.thread_id).where(
+            tuple_(Thread.project, Thread.thread_id).in_(list(pairs))
         )
     )
-    found = {row[0] for row in result.all()}
-    missing = [t for t in references_threads if t not in found]
+    found = {(row[0], row[1]) for row in result.all()}
+    missing = [t for t in references_threads if parsed[t] not in found]
     if missing:
         raise ChatroomIntegrityError(
             f"references_threads contains unknown thread_id(s): {missing}",
@@ -900,10 +933,26 @@ async def audit_project(
             )
 
     # Invariant 5 (dangling_thread_reference): references_threads entry missing
-    known_thread_ids = set(threads_by_id.keys())
+    # Refs are compared as (project, thread_id) pairs, the same reading
+    # assert_references_threads_exist uses (X-1).
+    known_pairs = {(project, t) for t in threads_by_id}
+    foreign = {
+        pair
+        for m in msg_rows
+        for ref in m.references_threads or []
+        if (pair := parse_thread_ref(ref, default_project=project)) is not None
+        and pair[0] != project
+    }
+    if foreign:
+        foreign_rows = await session.execute(
+            select(Thread.project, Thread.thread_id).where(
+                tuple_(Thread.project, Thread.thread_id).in_(list(foreign))
+            )
+        )
+        known_pairs |= {(r[0], r[1]) for r in foreign_rows.all()}
     for m in msg_rows:
         for ref in m.references_threads or []:
-            if ref not in known_thread_ids:
+            if parse_thread_ref(ref, default_project=project) not in known_pairs:
                 issues.append(
                     IntegrityIssue(
                         type="dangling_thread_reference",

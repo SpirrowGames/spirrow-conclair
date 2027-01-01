@@ -707,3 +707,95 @@ async def test_ordinary_row_cannot_gain_relay_mark(
                 ),
                 {"p": PROJECT},
             )
+
+
+# ----- X-1 / X-3 / X-7: cross-project target and the per-head limit -----
+
+OTHER = "relay-other"
+
+
+async def _open_in(client: AsyncClient, project: str, thread_id: str) -> None:
+    resp = await client.post(
+        f"/v1/projects/{project}/threads",
+        json={
+            "thread_id": thread_id,
+            "title": thread_id,
+            "owner": "Bohr",
+            "propose_content": "kickoff",
+        },
+    )
+    assert resp.status_code == 201, resp.text
+
+
+@pytest.mark.asyncio
+async def test_project_qualified_target_is_relayed(client: AsyncClient, uds: AsyncClient) -> None:
+    await _open(client, "T-O")
+    await _open_in(client, OTHER, "T-T")
+    head = await _uds_post(uds, "T-O", refs=[f"{OTHER}/T-T"])
+    resp = await _relay(uds, head, target=f"{OTHER}/T-T")
+    assert resp.status_code == 201, resp.text
+    view = (await client.get(f"/v1/projects/{OTHER}/threads/T-T")).json()
+    msg = next(m for m in view["messages"] if m["msg_id"] == resp.json()["msg_id"])
+    assert msg["relay_origin"]["project"] == PROJECT
+    assert msg["content"].split("\n", 1)[0] == (
+        f"<!-- mindwire:relay v1 origin={PROJECT}/T-O head={head} persona=Bohr -->"
+    )
+
+
+@pytest.mark.asyncio
+async def test_bare_reference_does_not_authorise_other_project(
+    client: AsyncClient, uds: AsyncClient
+) -> None:
+    """Advisory 3: a bare ``T-T`` names the origin's project, not ``OTHER/T-T``."""
+    await _open(client, "T-O")
+    await _open(client, "T-T")
+    await _open_in(client, OTHER, "T-T")
+    head = await _uds_post(uds, "T-O", refs=["T-T"])
+    _refused(await _relay(uds, head, target=f"{OTHER}/T-T"), 403, "RelayTargetNotReferenced")
+    # ...while the qualified form of the same-project thread equals the bare one.
+    resp = await _relay(uds, head, target=f"{PROJECT}/T-T")
+    assert resp.status_code == 201, resp.text
+
+
+@pytest.mark.asyncio
+async def test_reference_to_unknown_project_refused(client: AsyncClient, uds: AsyncClient) -> None:
+    await _open(client, "T-O")
+    resp = await uds.post(
+        f"/v1/projects/{PROJECT}/threads/T-O/messages",
+        json={
+            "type": "answer",
+            "author": "Heisenberg",
+            "content": "c",
+            "references_threads": ["no-such-project/T-T"],
+            "authenticated_principal": HUMAN,
+        },
+    )
+    assert resp.status_code >= 400, resp.text
+
+
+@pytest.mark.asyncio
+async def test_fourth_relay_of_one_head_refused(client: AsyncClient, uds: AsyncClient) -> None:
+    """X-7: distinct targets, same head -> three succeed, the fourth is refused."""
+    await _open(client, "T-O")
+    targets = ["T-1", "T-2", "T-3", "T-4"]
+    for t in targets:
+        await _open_in(client, OTHER, t)
+    head = await _uds_post(uds, "T-O", refs=[f"{OTHER}/{t}" for t in targets])
+    for t in targets[:3]:
+        resp = await _relay(uds, head, target=f"{OTHER}/{t}")
+        assert resp.status_code == 201, resp.text
+    _refused(await _relay(uds, head, target=f"{OTHER}/T-4"), 409, "RelayTurnLimit")
+
+
+@pytest.mark.asyncio
+async def test_concurrent_relays_of_one_head_capped(client: AsyncClient, uds: AsyncClient) -> None:
+    """X-7: sent at once, at most three succeed."""
+    await _open(client, "T-O")
+    targets = [f"T-c{i}" for i in range(5)]
+    for t in targets:
+        await _open_in(client, OTHER, t)
+    head = await _uds_post(uds, "T-O", refs=[f"{OTHER}/{t}" for t in targets])
+    results = await asyncio.gather(
+        *(_relay(uds, head, target=f"{OTHER}/{t}") for t in targets)
+    )
+    assert sum(r.status_code == 201 for r in results) == 3

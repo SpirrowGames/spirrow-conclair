@@ -24,6 +24,9 @@ Changes:
 * **X-2 CHECK** -- ``threads_thread_id_no_slash_check``: a new thread id may
   not contain ``/``. True on arrival because of the precondition above.
 
+* **X-3 unique index** -- ``uq_messages_relay_post`` gains
+  ``relay_origin->>'project'``: the row's ``project`` is now the *target's*
+  project, so the origin's project must be part of the duplicate key.
 * **X-5b CHECK** -- ``messages_relay_origin_principal_check`` becomes
   ``relay_origin IS NULL OR (relay_origin->>'kind' = 'post') IS TRUE OR
   authenticated_principal IS NOT NULL``. Only a relay *post* may be written
@@ -56,6 +59,17 @@ depends_on = None
 
 PRINCIPAL_CHECK = "messages_relay_origin_principal_check"
 NO_SLASH_CHECK = "threads_thread_id_no_slash_check"
+RELAY_POST_UNIQUE = "uq_messages_relay_post"
+NEW_UNIQUE_SQL = (
+    f"CREATE UNIQUE INDEX {RELAY_POST_UNIQUE} ON messages "
+    "(project, (relay_origin->>'project'), (relay_origin->>'thread_id'), "
+    "(relay_origin->>'head_msg_id'), thread_id) WHERE relay_origin->>'kind' = 'post'"
+)
+OLD_UNIQUE_SQL = (
+    f"CREATE UNIQUE INDEX {RELAY_POST_UNIQUE} ON messages "
+    "(project, (relay_origin->>'thread_id'), (relay_origin->>'head_msg_id'), "
+    "thread_id) WHERE relay_origin->>'kind' = 'post'"
+)
 TRIGGER_FN = "messages_principal_immutable_fn"
 #: Same SQLSTATE as 0013.
 IMMUTABLE_SQLSTATE = "CP001"
@@ -128,6 +142,8 @@ def upgrade() -> None:
             f"{names}. Back-fill them and rerun."
         )
     op.create_check_constraint(NO_SLASH_CHECK, "threads", "position('/' in thread_id) = 0")
+    op.execute(f"DROP INDEX IF EXISTS {RELAY_POST_UNIQUE}")
+    op.execute(NEW_UNIQUE_SQL)
     op.drop_constraint(PRINCIPAL_CHECK, "messages", type_="check")
     op.create_check_constraint(PRINCIPAL_CHECK, "messages", NEW_PRINCIPAL_CHECK_SQL)
     op.execute(
@@ -142,3 +158,5 @@ def downgrade() -> None:
     op.drop_constraint(PRINCIPAL_CHECK, "messages", type_="check")
     op.create_check_constraint(PRINCIPAL_CHECK, "messages", OLD_PRINCIPAL_CHECK_SQL)
     op.drop_constraint(NO_SLASH_CHECK, "threads", type_="check")
+    op.execute(f"DROP INDEX IF EXISTS {RELAY_POST_UNIQUE}")
+    op.execute(OLD_UNIQUE_SQL)

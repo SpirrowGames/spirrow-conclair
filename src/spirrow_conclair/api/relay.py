@@ -15,7 +15,7 @@ Order inside the route, and why:
    persona, principal, marker in body.
 2. ``fetch_thread_or_raise`` on origin and target -- **existence only**
    (404). Nothing read here is used to decide.
-3. ``lock_thread`` on both rows in ascending ``thread_id`` order. After it,
+3. ``lock_thread`` on both rows in ascending ``(project, thread_id)`` order. After it,
    ``origin.status`` is the committed value at lock time (``lock_thread``'s
    contract), and every later check is a fresh SQL statement under READ
    COMMITTED.
@@ -36,7 +36,7 @@ import re
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Path, Request, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -116,18 +116,55 @@ def build_header(*, project: str, origin: str, head_msg_id: str, persona: str) -
     return header
 
 
+#: X-7: at most this many relay posts per (origin project, origin thread, head).
+RELAY_TURN_LIMIT = 3
+
+
 async def _existing_relay(
-    session: AsyncSession, *, project: str, origin: str, head_msg_id: str, target: str
+    session: AsyncSession,
+    *,
+    project: str,
+    origin: str,
+    head_msg_id: str,
+    target_project: str,
+    target: str,
 ) -> str | None:
+    """X-3: the duplicate key includes the target's project and the origin's."""
     return await session.scalar(
         select(Message.msg_id).where(
-            Message.project == project,
+            Message.project == target_project,
             Message.thread_id == target,
             Message.relay_origin["kind"].astext == RELAY_KIND_POST,
+            Message.relay_origin["project"].astext == project,
             Message.relay_origin["thread_id"].astext == origin,
             Message.relay_origin["head_msg_id"].astext == head_msg_id,
         )
     )
+
+
+async def _relays_of_head(
+    session: AsyncSession, *, project: str, origin: str, head_msg_id: str
+) -> int:
+    """X-7: relay posts already made for this head, in any target project."""
+    count = await session.scalar(
+        select(func.count())
+        .select_from(Message)
+        .where(
+            Message.relay_origin["kind"].astext == RELAY_KIND_POST,
+            Message.relay_origin["project"].astext == project,
+            Message.relay_origin["thread_id"].astext == origin,
+            Message.relay_origin["head_msg_id"].astext == head_msg_id,
+        )
+    )
+    return int(count or 0)
+
+
+def split_target(target: str, *, origin_project: str) -> tuple[str, str]:
+    """X-3: ``T`` -> ``(origin_project, T)``, ``P/T`` -> ``(P, T)`` (first ``/``)."""
+    if "/" in target:
+        target_project, target_thread = target.split("/", 1)
+        return (target_project, target_thread)
+    return (origin_project, target)
 
 
 def _duplicate(msg_id: str | None) -> ChatroomRelayStateError:
@@ -155,10 +192,12 @@ async def relay(
     if via_http:
         await note_identity(session, route="uds:relay", identity=body.persona)
     origin_id = thread_id
+    target_project, target_id = split_target(body.target, origin_project=project)
     check_identifiers(
         project=project,
         origin=origin_id,
-        target=body.target,
+        target_project=target_project,
+        target=target_id,
         persona=body.persona,
         head_msg_id=body.head_msg_id,
     )
@@ -197,11 +236,15 @@ async def relay(
                 session, project=project, thread_id=origin_id
             )
             target = await integrity_svc.fetch_thread_or_raise(
-                session, project=project, thread_id=body.target
+                session, project=target_project, thread_id=target_id
             )
-            # Ascending thread_id, so two relays in opposite directions take
-            # the rows in the same order. Same thread twice -> one lock.
-            to_lock = {origin.thread_id: origin, target.thread_id: target}
+            # Ascending (project, thread_id), so two relays in opposite
+            # directions take the rows in the same order (X-3). The origin is
+            # always in the set; same thread twice -> one lock.
+            to_lock = {
+                (origin.project, origin.thread_id): origin,
+                (target.project, target.thread_id): target,
+            }
             for key in sorted(to_lock):
                 await messages_api.lock_thread(session, to_lock[key])
 
@@ -261,7 +304,14 @@ async def relay(
                 if authorizers
                 else []
             )
-            if not any(body.target in (r or []) for r in refs):
+            # Compared as (project, thread_id) pairs (X-1 / X-3): a bare ref
+            # names a thread of the origin's project.
+            wanted = (target_project, target_id)
+            if not any(
+                integrity_svc.parse_thread_ref(ref, default_project=project) == wanted
+                for r in refs
+                for ref in (r or [])
+            ):
                 raise ChatroomRelayPermissionError(
                     "RelayTargetNotReferenced",
                     f"'{body.target}' is not referenced by an authenticated msg "
@@ -273,14 +323,30 @@ async def relay(
                 project=project,
                 origin=origin_id,
                 head_msg_id=body.head_msg_id,
-                target=body.target,
+                target_project=target_project,
+                target=target_id,
             )
             if existing is not None:
                 raise _duplicate(existing)
 
+            # X-7: counted under the origin lock, so concurrent relays of
+            # one head serialise here whatever their targets.
+            if (
+                await _relays_of_head(
+                    session, project=project, origin=origin_id, head_msg_id=body.head_msg_id
+                )
+                >= RELAY_TURN_LIMIT
+            ):
+                raise ChatroomRelayStateError(
+                    "RelayTurnLimit",
+                    f"head {body.head_msg_id} has already been relayed "
+                    f"{RELAY_TURN_LIMIT} times",
+                    details={"limit": RELAY_TURN_LIMIT},
+                )
+
             msg_orm, _ = await messages_api.post_message_in_session(
                 session,
-                project=project,
+                project=target_project,
                 thread=target,
                 msg_type="report",
                 author=body.persona,
@@ -307,7 +373,8 @@ async def relay(
                 project=project,
                 origin=origin_id,
                 head_msg_id=body.head_msg_id,
-                target=body.target,
+                target_project=target_project,
+                target=target_id,
             )
         raise _duplicate(winner) from exc
 

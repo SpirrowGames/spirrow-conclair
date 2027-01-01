@@ -192,12 +192,14 @@ class Message(Base):
             "relay_origin IS NULL OR jsonb_typeof(relay_origin) = 'object'",
             name="messages_relay_origin_shape_check",
         ),
-        # One relay per (origin thread, head, target thread). ``project`` is
-        # both the origin's and the target's project. The relay route maps
-        # a collision on this index to 409 ``RelayDuplicate``.
+        # One relay per (origin project, origin thread, head, target
+        # project, target thread). ``project`` is the row's -- the target's
+        # -- project; the origin's is ``relay_origin->>'project'`` (0021,
+        # X-3). The relay route maps a collision to 409 ``RelayDuplicate``.
         Index(
             "uq_messages_relay_post",
             "project",
+            text("(relay_origin->>'project')"),
             text("(relay_origin->>'thread_id')"),
             text("(relay_origin->>'head_msg_id')"),
             "thread_id",
