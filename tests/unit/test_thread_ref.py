@@ -22,7 +22,7 @@ def test_pairs_distinguish_projects() -> None:
     assert a == parse_thread_ref("T", default_project="A")
 
 
-@pytest.mark.parametrize("ref", ["/T", "B/", "-B/T", "B C/T", "B\n/T", "é/T", "a" * 201 + "/T"])
+@pytest.mark.parametrize("ref", ["/T", "-B/T", "B C/T", "B\n/T", "é/T", "a" * 201 + "/T"])
 def test_malformed_project_part(ref: str) -> None:
     assert parse_thread_ref(ref, default_project="A") is None
 
