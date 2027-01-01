@@ -72,10 +72,37 @@ def test_uds_models_accept_principal(model: type) -> None:
     assert parsed.authenticated_principal == GOOD
 
 
-@pytest.mark.parametrize("model", _MODELS, ids=lambda m: m.__name__)
+#: The relay post is the one UDS body whose principal is optional (ruling
+#: msg-365, X-5a); every other UDS body still requires it.
+_PRINCIPAL_REQUIRED = [m for m in _MODELS if m is not RelayRequest]
+
+
+@pytest.mark.parametrize("model", _PRINCIPAL_REQUIRED, ids=lambda m: m.__name__)
 def test_uds_models_require_principal(model: type) -> None:
     with pytest.raises(ChatroomPrincipalInvalidError):
         model.model_validate(_VALID[model])
+
+
+def test_relay_request_principal_optional() -> None:
+    parsed = RelayRequest.model_validate(_VALID[RelayRequest])
+    assert parsed.authenticated_principal is None
+    parsed = RelayRequest.model_validate(
+        {**_VALID[RelayRequest], "authenticated_principal": None}
+    )
+    assert parsed.authenticated_principal is None
+
+
+@pytest.mark.parametrize("value", ["", "github:x", "google:x\n", 123])
+def test_relay_request_refuses_malformed_principal(value: object) -> None:
+    with pytest.raises(ChatroomPrincipalInvalidError):
+        RelayRequest.model_validate(
+            {**_VALID[RelayRequest], "authenticated_principal": value}
+        )
+
+
+def test_relay_request_refuses_relay_origin_without_principal() -> None:
+    with pytest.raises(ChatroomPrincipalFieldForbiddenError):
+        RelayRequest.model_validate({**_VALID[RelayRequest], "relay_origin": {}})
 
 
 @pytest.mark.parametrize("model", _MODELS, ids=lambda m: m.__name__)

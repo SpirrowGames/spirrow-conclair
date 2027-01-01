@@ -57,6 +57,12 @@ class Settings(BaseSettings):
     # (``RelayPrincipalScope``), so the relay credential cannot write the
     # references that M-3 d counts as permission.
     relay_principal: str = ""
+    # X-6 (T-conclair-cross-project-references-and-relay-target, Obj-9-1):
+    # the principals (the human's and Fermi's) whose references on a
+    # non-relay msg authorise a relay post, compared by exact string
+    # equality. Empty (the default) refuses every relay post with
+    # ``RelayTargetNotReferenced``. Read from the environment as a JSON list.
+    relay_reference_authorizers: list[str] = Field(default_factory=list)
     # --- relay open (spirrow-magickit/T-chatroom-relay-open-thread v2) ---
     #
     # Rolling-24h limits on stage-1 opens (kind "open"): per origin thread

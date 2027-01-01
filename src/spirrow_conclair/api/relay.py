@@ -168,14 +168,9 @@ async def relay(
             f"persona '{body.persona}' may not relay",
             details={"persona": body.persona},
         )
-    relay_principal = settings.relay_principal
-    # Compared with the configured principal only -- never with `author`
-    # (ADR-2026-05-27-09 D-4). Empty config refuses every relay.
-    if not relay_principal or body.authenticated_principal != relay_principal:
-        raise ChatroomRelayPermissionError(
-            "RelayPrincipalNotAllowed",
-            "this principal may not relay",
-        )
+    # No caller-principal check (ruling msg-365, X-5a): what must hold is
+    # that the relay mark is written only by this route, not who calls it.
+    # ``authenticated_principal`` is stored as sent, NULL when absent.
     if RELAY_MARKER in body.content.lower():
         raise ChatroomRelayUnprocessableError(
             "RelayMarkerInBody",
@@ -248,19 +243,24 @@ async def relay(
                     details={"next_participant": head.next_participant},
                 )
 
-            # d -- reference: only references written by a principal that
-            # is not the relay principal, on a non-relay msg, count.
+            # d -- reference (X-6): only references on a non-relay msg whose
+            # authenticated_principal is one of relay_reference_authorizers
+            # count. An empty list matches no row, so every relay is refused.
+            authorizers = list(settings.relay_reference_authorizers)
             refs = (
-                await session.scalars(
-                    select(Message.references_threads).where(
-                        Message.project == project,
-                        Message.thread_id == origin_id,
-                        Message.authenticated_principal.is_not(None),
-                        Message.relay_origin.is_(None),
-                        Message.authenticated_principal != relay_principal,
+                (
+                    await session.scalars(
+                        select(Message.references_threads).where(
+                            Message.project == project,
+                            Message.thread_id == origin_id,
+                            Message.relay_origin.is_(None),
+                            Message.authenticated_principal.in_(authorizers),
+                        )
                     )
-                )
-            ).all()
+                ).all()
+                if authorizers
+                else []
+            )
             if not any(body.target in (r or []) for r in refs):
                 raise ChatroomRelayPermissionError(
                     "RelayTargetNotReferenced",

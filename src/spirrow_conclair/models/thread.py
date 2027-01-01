@@ -52,6 +52,12 @@ class Thread(Base):
 
     __table_args__ = (
         PrimaryKeyConstraint("project", "thread_id", name="threads_pkey"),
+        # Migration 0021 (X-2): ``<project>/<thread-id>`` splits at the first
+        # '/', so a thread id may not contain one.
+        CheckConstraint(
+            "position('/' in thread_id) = 0",
+            name="threads_thread_id_no_slash_check",
+        ),
         CheckConstraint(
             f"status IN {THREAD_STATUSES}",
             name="threads_status_check",

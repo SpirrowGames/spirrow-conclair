@@ -178,10 +178,14 @@ class Message(Base):
             "tier_c IS NULL OR jsonb_typeof(tier_c) = 'object'",
             name="messages_tier_c_shape_check",
         ),
-        # Migration 0013. A relay row names its principal, and its
-        # provenance is an object. Mirrors of the literal SQL there.
+        # Migrations 0013 / 0021. A relay row names its principal unless it
+        # is a relay post (ruling msg-365); ``IS TRUE`` keeps a missing or
+        # JSON-null kind from evaluating to NULL. Its provenance is an
+        # object. Mirrors of the literal SQL there.
         CheckConstraint(
-            "relay_origin IS NULL OR authenticated_principal IS NOT NULL",
+            "relay_origin IS NULL "
+            "OR (relay_origin->>'kind' = 'post') IS TRUE "
+            "OR authenticated_principal IS NOT NULL",
             name="messages_relay_origin_principal_check",
         ),
         CheckConstraint(
