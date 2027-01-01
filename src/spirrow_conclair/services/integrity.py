@@ -979,18 +979,25 @@ async def audit_project(
         known_pairs |= await existing_thread_pairs(session, foreign)
     for m in msg_rows:
         for ref in m.references_threads or []:
-            if parse_thread_ref(ref, default_project=project) not in known_pairs:
-                issues.append(
-                    IntegrityIssue(
-                        type="dangling_thread_reference",
-                        thread_id=m.thread_id,
-                        msg_id=m.msg_id,
-                        details=(
-                            f"references_threads entry '{ref}' does not exist "
-                            f"in project '{project}'"
-                        ),
-                    )
+            pair = parse_thread_ref(ref, default_project=project)
+            if pair in known_pairs:
+                continue
+            # Name the project the lookup ran against: the parsed one for a
+            # qualified ref (X-1), not the audited project.
+            details = (
+                f"references_threads entry '{ref}' is not a valid reference"
+                if pair is None
+                else f"references_threads entry '{ref}' does not exist: no thread "
+                f"'{pair[1]}' in project '{pair[0]}'"
+            )
+            issues.append(
+                IntegrityIssue(
+                    type="dangling_thread_reference",
+                    thread_id=m.thread_id,
+                    msg_id=m.msg_id,
+                    details=details,
                 )
+            )
 
     # Inconsistent resolved: thread.status='resolved' but resolved_by_msg empty,
     # or non-resolved thread has resolved_by_msg populated.

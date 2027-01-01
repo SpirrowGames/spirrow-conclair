@@ -225,5 +225,34 @@ async def test_audit_reads_cross_project_references_as_pairs(
     r = await client.get("/v1/projects/p/integrity")
     dangling = [i for i in r.json()["issues"] if i["type"] == "dangling_thread_reference"]
     assert [(i["msg_id"], i["details"]) for i in dangling] == [
-        ("msg-900", "references_threads entry 'q/T-1' does not exist in project 'p'")
+        ("msg-900", "references_threads entry 'q/T-1' does not exist: no thread 'T-1' in project 'q'")
+    ]
+
+
+async def test_audit_reports_malformed_reference_separately(
+    client: AsyncClient,
+    session_factory: async_sessionmaker,
+) -> None:
+    """A ref whose project part is malformed names no lookup project (PR #57 gate round 2)."""
+    r = await client.post(
+        "/v1/projects/p/threads",
+        json={"thread_id": "T-1", "title": "t", "owner": "alice", "propose_content": "s"},
+    )
+    assert r.status_code == 201, r.text
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO messages (project, msg_id, thread_id, author, timestamp, type, "
+                "content, references_threads) VALUES ('p', 'msg-901', 'T-1', 'alice', :now, "
+                "'answer', 'c', CAST(:refs AS jsonb))"
+            ),
+            {"now": datetime.now(timezone.utc), "refs": '["-bad/T-1", "T-gone"]'},
+        )
+        await session.commit()
+
+    r = await client.get("/v1/projects/p/integrity")
+    dangling = [i for i in r.json()["issues"] if i["type"] == "dangling_thread_reference"]
+    assert sorted((i["msg_id"], i["details"]) for i in dangling) == [
+        ("msg-901", "references_threads entry '-bad/T-1' is not a valid reference"),
+        ("msg-901", "references_threads entry 'T-gone' does not exist: no thread 'T-gone' in project 'p'"),
     ]
