@@ -161,10 +161,7 @@ async def _relays_of_head(
 
 def split_target(target: str, *, origin_project: str) -> tuple[str, str]:
     """X-3: ``T`` -> ``(origin_project, T)``, ``P/T`` -> ``(P, T)`` (first ``/``)."""
-    if "/" in target:
-        target_project, target_thread = target.split("/", 1)
-        return (target_project, target_thread)
-    return (origin_project, target)
+    return integrity_svc.split_thread_ref(target, default_project=origin_project)
 
 
 def _duplicate(msg_id: str | None) -> ChatroomRelayStateError:

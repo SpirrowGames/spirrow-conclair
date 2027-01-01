@@ -641,6 +641,43 @@ async def assert_close_sanction_evidence(
 PROJECT_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}", re.ASCII)
 
 
+#: Pairs per lookup: 2 bound parameters each, far below asyncpg's 32767.
+PAIR_LOOKUP_BATCH = 1000
+
+
+def split_thread_ref(ref: str, *, default_project: str) -> tuple[str, str]:
+    """The one addressing convention (X-1 / X-3), without validation.
+
+    ``T`` -> ``(default_project, T)``; ``P/T`` -> ``(P, T)``, split at the
+    first ``/``. Callers validate the parts with their own error contract.
+    """
+    if "/" in ref:
+        ref_project, thread_id = ref.split("/", 1)
+        return (ref_project, thread_id)
+    return (default_project, ref)
+
+
+async def existing_thread_pairs(
+    session: AsyncSession, pairs: set[tuple[str, str]]
+) -> set[tuple[str, str]]:
+    """The subset of ``pairs`` that name existing threads, looked up in
+    batches of :data:`PAIR_LOOKUP_BATCH` so no statement nears the driver's
+    bound-parameter limit. Pinned by
+    ``tests/unit/test_thread_ref.py::test_existing_thread_pairs_batches``.
+    """
+    ordered = sorted(pairs)
+    found: set[tuple[str, str]] = set()
+    for start in range(0, len(ordered), PAIR_LOOKUP_BATCH):
+        batch = ordered[start : start + PAIR_LOOKUP_BATCH]
+        result = await session.execute(
+            select(Thread.project, Thread.thread_id).where(
+                tuple_(Thread.project, Thread.thread_id).in_(batch)
+            )
+        )
+        found |= {(row[0], row[1]) for row in result.all()}
+    return found
+
+
 def parse_thread_ref(ref: str, *, default_project: str) -> tuple[str, str] | None:
     """X-1: ``T`` -> ``(default_project, T)``; ``P/T`` -> ``(P, T)``.
 
@@ -652,7 +689,7 @@ def parse_thread_ref(ref: str, *, default_project: str) -> tuple[str, str] | Non
     """
     if "/" not in ref:
         return (default_project, ref)
-    ref_project, thread_id = ref.split("/", 1)
+    ref_project, thread_id = split_thread_ref(ref, default_project=default_project)
     if PROJECT_REF_RE.fullmatch(ref_project) is None or not thread_id:
         return None
     return (ref_project, thread_id)
@@ -680,12 +717,7 @@ async def assert_references_threads_exist(
             details={"malformed": malformed, "project": project},
         )
     pairs = {pair for pair in parsed.values() if pair is not None}
-    result = await session.execute(
-        select(Thread.project, Thread.thread_id).where(
-            tuple_(Thread.project, Thread.thread_id).in_(list(pairs))
-        )
-    )
-    found = {(row[0], row[1]) for row in result.all()}
+    found = await existing_thread_pairs(session, pairs)
     missing = [t for t in references_threads if parsed[t] not in found]
     if missing:
         raise ChatroomIntegrityError(
@@ -944,12 +976,7 @@ async def audit_project(
         and pair[0] != project
     }
     if foreign:
-        foreign_rows = await session.execute(
-            select(Thread.project, Thread.thread_id).where(
-                tuple_(Thread.project, Thread.thread_id).in_(list(foreign))
-            )
-        )
-        known_pairs |= {(r[0], r[1]) for r in foreign_rows.all()}
+        known_pairs |= await existing_thread_pairs(session, foreign)
     for m in msg_rows:
         for ref in m.references_threads or []:
             if parse_thread_ref(ref, default_project=project) not in known_pairs:

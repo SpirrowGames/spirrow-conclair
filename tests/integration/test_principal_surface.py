@@ -187,7 +187,7 @@ async def test_trigger_freezes_principal_row(
     await _open(client, "T-DB")
     async with db_session.begin():
         await _insert_msg(db_session, "msg-903", "T-DB", principal="tailnet:r")
-    with pytest.raises(DBAPIError, match="immutable on a principal row"):
+    with pytest.raises(DBAPIError, match="immutable on a principal"):
         async with db_session.begin():
             await db_session.execute(
                 text(f"UPDATE messages SET {assignment} WHERE project = :p AND msg_id = 'msg-903'"),

@@ -350,7 +350,7 @@ async def test_reference_from_relay_msg_does_not_count(
                 "content, references_threads, authenticated_principal, relay_origin) "
                 "VALUES (:p, 'msg-60', 'T-O', 'Bohr', now(), 'report', 'c', "
                 "'[\"T-T\"]'::jsonb, :ap, "
-                "'{\"kind\": \"post\", \"thread_id\": \"T-X\", \"head_msg_id\": \"msg-1\"}'::jsonb)"
+                "'{\"kind\": \"post\", \"project\": \"p\", \"thread_id\": \"T-X\", \"head_msg_id\": \"msg-1\"}'::jsonb)"
             ),
             {"p": PROJECT, "ap": HUMAN},
         )
@@ -798,4 +798,31 @@ async def test_concurrent_relays_of_one_head_capped(client: AsyncClient, uds: As
     results = await asyncio.gather(
         *(_relay(uds, head, target=f"{OTHER}/{t}") for t in targets)
     )
-    assert sum(r.status_code == 201 for r in results) == 3
+    statuses = sorted(r.status_code for r in results)
+    assert statuses == [201, 201, 201, 409, 409], [r.text for r in results]
+    assert all(
+        r.json()["error_type"] == "RelayTurnLimit" for r in results if r.status_code == 409
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "relay_origin",
+    [
+        '{"kind": "post", "thread_id": "T-X", "head_msg_id": "msg-1"}',  # project missing
+        '{"kind": "post", "project": null, "thread_id": "T-X", "head_msg_id": "msg-1"}',
+    ],
+)
+async def test_relay_post_requires_origin_project(
+    client: AsyncClient, db_session: AsyncSession, relay_origin: str
+) -> None:
+    """PR #57 gate #1: a post without origin project would escape the unique key."""
+    from sqlalchemy.exc import IntegrityError
+
+    await _open(client, "T-O")
+    with pytest.raises(IntegrityError, match="messages_relay_post_project_check"):
+        async with db_session.begin():
+            await db_session.execute(
+                text(_INSERT_RELAY_ROW),
+                {"p": PROJECT, "m": "msg-73", "ap": HUMAN, "ro": relay_origin},
+            )

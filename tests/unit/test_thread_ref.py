@@ -30,3 +30,45 @@ def test_malformed_project_part(ref: str) -> None:
 def test_split_target() -> None:
     assert split_target("T", origin_project="A") == ("A", "T")
     assert split_target("B/T", origin_project="A") == ("B", "T")
+
+
+class _FakeResult:
+    def __init__(self, rows: list[tuple[str, str]]) -> None:
+        self._rows = rows
+
+    def all(self) -> list[tuple[str, str]]:
+        return self._rows
+
+
+class _FakeSession:
+    """Answers each lookup with the pairs of its batch that are in ``known``."""
+
+    def __init__(self, known: set[tuple[str, str]]) -> None:
+        self.known = known
+        self.batch_sizes: list[int] = []
+
+    async def execute(self, stmt):  # type: ignore[no-untyped-def]
+        params = stmt.compile().params
+        values = next(v for v in params.values() if isinstance(v, list))
+        self.batch_sizes.append(len(values))
+        return _FakeResult([tuple(v) for v in values if tuple(v) in self.known])
+
+
+@pytest.mark.asyncio
+async def test_existing_thread_pairs_batches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PR #57 gate #2: no single lookup carries more than PAIR_LOOKUP_BATCH pairs."""
+    from spirrow_conclair.services import integrity
+
+    monkeypatch.setattr(integrity, "PAIR_LOOKUP_BATCH", 3)
+    pairs = {("q", f"T-{i}") for i in range(7)}
+    known = {("q", "T-0"), ("q", "T-4"), ("q", "T-6")}
+    session = _FakeSession(known)
+    found = await integrity.existing_thread_pairs(session, pairs)  # type: ignore[arg-type]
+    assert found == known
+    assert session.batch_sizes == [3, 3, 1]
+
+
+def test_default_batch_is_below_parameter_limit() -> None:
+    from spirrow_conclair.services import integrity
+
+    assert 2 * integrity.PAIR_LOOKUP_BATCH < 32767

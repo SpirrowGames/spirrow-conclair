@@ -192,6 +192,14 @@ class Message(Base):
             "relay_origin IS NULL OR jsonb_typeof(relay_origin) = 'object'",
             name="messages_relay_origin_shape_check",
         ),
+        # Migration 0021: a relay post names its origin project, which is
+        # part of the unique key below (NULL would be distinct there).
+        CheckConstraint(
+            "relay_origin IS NULL "
+            "OR (relay_origin->>'kind' = 'post') IS NOT TRUE "
+            "OR relay_origin->>'project' IS NOT NULL",
+            name="messages_relay_post_project_check",
+        ),
         # One relay per (origin project, origin thread, head, target
         # project, target thread). ``project`` is the row's -- the target's
         # -- project; the origin's is ``relay_origin->>'project'`` (0021,
