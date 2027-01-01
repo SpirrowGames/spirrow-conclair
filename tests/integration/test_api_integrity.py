@@ -194,3 +194,66 @@ async def test_detects_a_stale_activity_key(
     assert len(stale) == 1, body["issues"]
     assert stale[0]["thread_id"] == "T-1"
     assert "msg-001" in stale[0]["details"]
+
+
+async def test_audit_reads_cross_project_references_as_pairs(
+    client: AsyncClient,
+    session_factory: async_sessionmaker,
+) -> None:
+    """X-1: refs are (project, thread_id) pairs in the audit too (PR #57 gate #3).
+
+    ``q/T-F`` exists; ``q/T-1`` does not, although ``p/T-1`` does; ``p/T-1``
+    is a qualified local ref. Only ``q/T-1`` is dangling.
+    """
+    for project, thread_id in [("p", "T-1"), ("q", "T-F")]:
+        r = await client.post(
+            f"/v1/projects/{project}/threads",
+            json={"thread_id": thread_id, "title": "t", "owner": "alice", "propose_content": "s"},
+        )
+        assert r.status_code == 201, r.text
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO messages (project, msg_id, thread_id, author, timestamp, type, "
+                "content, references_threads) VALUES ('p', 'msg-900', 'T-1', 'alice', :now, "
+                "'answer', 'c', CAST(:refs AS jsonb))"
+            ),
+            {"now": datetime.now(timezone.utc), "refs": '["q/T-F", "q/T-1", "p/T-1"]'},
+        )
+        await session.commit()
+
+    r = await client.get("/v1/projects/p/integrity")
+    dangling = [i for i in r.json()["issues"] if i["type"] == "dangling_thread_reference"]
+    assert [(i["msg_id"], i["details"]) for i in dangling] == [
+        ("msg-900", "references_threads entry 'q/T-1' does not exist: no thread 'T-1' in project 'q'")
+    ]
+
+
+async def test_audit_reports_malformed_reference_separately(
+    client: AsyncClient,
+    session_factory: async_sessionmaker,
+) -> None:
+    """A malformed ref (bad project part, or empty) names no lookup project (PR #57 gate rounds 2-3)."""
+    r = await client.post(
+        "/v1/projects/p/threads",
+        json={"thread_id": "T-1", "title": "t", "owner": "alice", "propose_content": "s"},
+    )
+    assert r.status_code == 201, r.text
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO messages (project, msg_id, thread_id, author, timestamp, type, "
+                "content, references_threads) VALUES ('p', 'msg-901', 'T-1', 'alice', :now, "
+                "'answer', 'c', CAST(:refs AS jsonb))"
+            ),
+            {"now": datetime.now(timezone.utc), "refs": '["-bad/T-1", "", "T-gone"]'},
+        )
+        await session.commit()
+
+    r = await client.get("/v1/projects/p/integrity")
+    dangling = [i for i in r.json()["issues"] if i["type"] == "dangling_thread_reference"]
+    assert sorted((i["msg_id"], i["details"]) for i in dangling) == [
+        ("msg-901", "references_threads entry '' is not a valid reference"),
+        ("msg-901", "references_threads entry '-bad/T-1' is not a valid reference"),
+        ("msg-901", "references_threads entry 'T-gone' does not exist: no thread 'T-gone' in project 'p'"),
+    ]

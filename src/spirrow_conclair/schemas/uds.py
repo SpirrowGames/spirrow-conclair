@@ -107,12 +107,24 @@ class RelayRequest(BaseModel):
     persona: str
     target: str
     content: str = Field(min_length=1)
-    authenticated_principal: str
+    #: Optional on the relay post only (ruling msg-365, X-5a): absent means
+    #: the caller is unauthenticated and the row stores NULL. A value that
+    #: is sent must still be well-formed. Every other UDS route keeps it
+    #: required (``_uds_before``).
+    authenticated_principal: str | None = None
 
     @model_validator(mode="before")
     @classmethod
     def _principal(cls, data: Any) -> Any:
-        return _uds_before(data)
+        if isinstance(data, dict):
+            if "relay_origin" in data:
+                raise ChatroomPrincipalFieldForbiddenError(
+                    "relay_origin is built by the server and cannot be sent",
+                    details={"fields": ["relay_origin"]},
+                )
+            if data.get("authenticated_principal") is not None:
+                check_principal(data["authenticated_principal"])
+        return data
 
 
 class RelayResponse(BaseModel):

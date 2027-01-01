@@ -178,22 +178,36 @@ class Message(Base):
             "tier_c IS NULL OR jsonb_typeof(tier_c) = 'object'",
             name="messages_tier_c_shape_check",
         ),
-        # Migration 0013. A relay row names its principal, and its
-        # provenance is an object. Mirrors of the literal SQL there.
+        # Migrations 0013 / 0021. A relay row names its principal unless it
+        # is a relay post (ruling msg-365); ``IS TRUE`` keeps a missing or
+        # JSON-null kind from evaluating to NULL. Its provenance is an
+        # object. Mirrors of the literal SQL there.
         CheckConstraint(
-            "relay_origin IS NULL OR authenticated_principal IS NOT NULL",
+            "relay_origin IS NULL "
+            "OR (relay_origin->>'kind' = 'post') IS TRUE "
+            "OR authenticated_principal IS NOT NULL",
             name="messages_relay_origin_principal_check",
         ),
         CheckConstraint(
             "relay_origin IS NULL OR jsonb_typeof(relay_origin) = 'object'",
             name="messages_relay_origin_shape_check",
         ),
-        # One relay per (origin thread, head, target thread). ``project`` is
-        # both the origin's and the target's project. The relay route maps
-        # a collision on this index to 409 ``RelayDuplicate``.
+        # Migration 0021: a relay post names its origin project, which is
+        # part of the unique key below (NULL would be distinct there).
+        CheckConstraint(
+            "relay_origin IS NULL "
+            "OR (relay_origin->>'kind' = 'post') IS NOT TRUE "
+            "OR relay_origin->>'project' IS NOT NULL",
+            name="messages_relay_post_project_check",
+        ),
+        # One relay per (origin project, origin thread, head, target
+        # project, target thread). ``project`` is the row's -- the target's
+        # -- project; the origin's is ``relay_origin->>'project'`` (0021,
+        # X-3). The relay route maps a collision to 409 ``RelayDuplicate``.
         Index(
             "uq_messages_relay_post",
             "project",
+            text("(relay_origin->>'project')"),
             text("(relay_origin->>'thread_id')"),
             text("(relay_origin->>'head_msg_id')"),
             "thread_id",

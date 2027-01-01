@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from spirrow_conclair.schemas.digest import ThreadDigestResponse
 from spirrow_conclair.schemas.principal import refuse_principal_fields
@@ -87,6 +87,15 @@ class OpenThreadRequest(BaseModel):
 
     thread_id: str = Field(min_length=1, max_length=200)
     title: str = Field(min_length=1, max_length=500)
+
+    @field_validator("thread_id")
+    @classmethod
+    def _no_slash(cls, value: str) -> str:
+        # X-2: '<project>/<thread-id>' splits at the first '/'. Pinned by
+        # tests/unit/test_thread_id_no_slash.py::test_open_refuses_slash.
+        if "/" in value:
+            raise ValueError("thread_id must not contain '/'")
+        return value
     owner: str = Field(min_length=1, max_length=200)
     propose_content: str = Field(min_length=1)
     tags: list[str] = Field(default_factory=list)
