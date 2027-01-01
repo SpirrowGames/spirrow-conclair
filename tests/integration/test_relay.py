@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Response
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -826,3 +826,90 @@ async def test_relay_post_requires_origin_project(
                 text(_INSERT_RELAY_ROW),
                 {"p": PROJECT, "m": "msg-73", "ap": HUMAN, "ro": relay_origin},
             )
+
+
+# ----- X-4 (msg-389 item 1): opposite-direction relays across projects -----
+
+
+async def _uds_post_in(uds: AsyncClient, project: str, thread_id: str, *, refs: list[str]) -> str:
+    resp = await uds.post(
+        f"/v1/projects/{project}/threads/{thread_id}/messages",
+        json={
+            "type": "answer",
+            "author": "Heisenberg",
+            "content": "please relay",
+            "references_threads": refs,
+            "next_participant": "Bohr",
+            "authenticated_principal": HUMAN,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()["msg"]["msg_id"]
+
+
+async def _relay_in(
+    uds: AsyncClient, project: str, origin: str, head: str, target: str
+) -> Response:
+    return await uds.post(
+        f"/v1/projects/{project}/threads/{origin}/relay",
+        json=_relay_body(head, target=target),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("thread_a", "thread_b"), [("T-1", "T-2"), ("T-X", "T-X")])
+async def test_cross_project_opposite_direction_relays_do_not_deadlock(
+    client: AsyncClient,
+    uds: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    thread_a: str,
+    thread_b: str,
+) -> None:
+    """``PROJECT/thread_a -> OTHER/thread_b`` and the reverse, at the same time.
+
+    Each request runs in its own session (the route's ``SessionDep``). A
+    two-party barrier placed in front of each request's first
+    ``lock_thread`` call holds both until both have opened their transaction
+    and fetched their rows, so neither has locked anything when the other
+    starts locking. What the test shows: both relays return 201 within the
+    timeout, and none fails with a server error (a Postgres deadlock, 40P01,
+    surfaces as 500). The barrier cannot force the two acquisitions to
+    interleave (one request may take both locks before the other takes its
+    first), so the lock order is pinned separately: the wrapper records the
+    ``(project, thread_id)`` each session asks ``lock_thread`` for, and every
+    session's sequence (first occurrences) must be ascending. The
+    ``(T-X, T-X)`` case shows that both directions complete, and lock in
+    ascending order, when the two threads share an id.
+    """
+    await _open(client, thread_a)
+    await _open_in(client, OTHER, thread_b)
+    head_a = await _uds_post_in(uds, PROJECT, thread_a, refs=[f"{OTHER}/{thread_b}"])
+    head_b = await _uds_post_in(uds, OTHER, thread_b, refs=[f"{PROJECT}/{thread_a}"])
+
+    real = messages_mod.lock_thread
+    barrier = asyncio.Barrier(2)
+    seen: dict[int, list[tuple[str, str]]] = {}
+
+    async def wrapped(session, thread):  # type: ignore[no-untyped-def]
+        if id(session) not in seen:
+            seen[id(session)] = []
+            await asyncio.wait_for(barrier.wait(), 10)
+        key = (thread.project, thread.thread_id)
+        if key not in seen[id(session)]:
+            seen[id(session)].append(key)
+        return await real(session, thread)
+
+    monkeypatch.setattr(messages_mod, "lock_thread", wrapped)
+
+    results = await asyncio.wait_for(
+        asyncio.gather(
+            _relay_in(uds, PROJECT, thread_a, head_a, f"{OTHER}/{thread_b}"),
+            _relay_in(uds, OTHER, thread_b, head_b, f"{PROJECT}/{thread_a}"),
+        ),
+        30,
+    )
+    assert [r.status_code for r in results] == [201, 201], [r.text for r in results]
+    assert len(seen) == 2  # both requests reached the barrier in their own session
+    expected = sorted([(PROJECT, thread_a), (OTHER, thread_b)])
+    for order in seen.values():
+        assert order == expected, seen
